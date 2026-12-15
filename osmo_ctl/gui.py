@@ -114,6 +114,42 @@ def _mode_combo(placeholder: str) -> QComboBox:
     return box
 
 
+def mode_text(c: dict, s: dict) -> str:
+    return f"{c.get('mode_name') or s['mode']} {c.get('mode_param') or ''}".strip()
+
+
+def video_text(s: dict) -> str:
+    return f"{s['resolution']} / {s['fps']}fps / EIS {s['eis']}"
+
+
+def video_key(s: dict) -> str:
+    """What is compared between cameras: the shown text plus the FOV code."""
+    return f"{video_text(s)} / FOV {s.get('fov_code', '?')}"
+
+
+def setting_mismatch(cams: list[dict]) -> dict[str, dict[str, str]]:
+    """camera id -> {"mode"/"video": what the other cameras mostly use} for every camera
+    whose setting differs from the majority (all of them when there is no majority).
+    Only shown in red: different settings may be intended, nothing is blocked."""
+    out: dict[str, dict[str, str]] = {}
+    have = [(c, c["status"]) for c in cams if c.get("status")]
+    for key, value in (("mode", lambda c, s: mode_text(c, s)), ("video", lambda c, s: video_key(s))):
+        vals = {c["id"]: value(c, s) for c, s in have}
+        if len(set(vals.values())) < 2:
+            continue
+        counts: dict[str, int] = {}
+        for v in vals.values():
+            counts[v] = counts.get(v, 0) + 1
+        top = max(counts.values())
+        majority = [v for v, n in counts.items() if n == top]
+        common = majority[0] if len(majority) == 1 else None
+        for cid, v in vals.items():
+            if v != common:
+                others = sorted({o for i, o in vals.items() if i != cid and o != v})
+                out.setdefault(cid, {})[key] = common or ", ".join(others)
+    return out
+
+
 class _Row:
     """One table row: status cells as QTableWidgetItems, controls as cell widgets."""
 
@@ -175,7 +211,8 @@ class CameraRow(_Row):
         self.set_cell("c_sleep", self.btn_sleep)
         self._snap: dict = {}
 
-    def update_view(self, c: dict) -> None:
+    def update_view(self, c: dict, mismatch: dict[str, str] | None = None) -> None:
+        mismatch = mismatch or {}
         self._snap = c
         s = c.get("status") or {}
         rec = bool(s.get("recording"))
@@ -196,8 +233,12 @@ class CameraRow(_Row):
             self.put("rec", "-", C_DIM)
 
         if s:
-            self.put("mode", f"{c.get('mode_name') or s['mode']} {c.get('mode_param') or ''}".strip())
-            self.put("video", f"{s['resolution']} / {s['fps']}fps / EIS {s['eis']}")
+            m = mismatch.get("mode")
+            self.put("mode", mode_text(c, s), C_RED if m else C_FG,
+                     tip=f"다른 카메라와 다름 (다른 카메라: {m})" if m else "")
+            m = mismatch.get("video")
+            self.put("video", video_text(s) + (" ⚠" if m else ""), C_RED if m else C_FG,
+                     tip=(f"{video_key(s)}\n다른 카메라와 다름 (다른 카메라: {m})" if m else video_key(s)))
             bat = s["battery"]
             self.put("battery", f"{bat}%", C_RED if bat <= 15 else C_FG)
             if s["sd_remain_mb"] == 0:
@@ -295,13 +336,14 @@ class AllRow(_Row):
         self.put("state", f"연결 {linked}/{n}", C_FG if linked == n else C_YEL if linked else C_DIM)
         self.put("rec", f"녹화 {rec}/{n}" + (f" · 슬립 {asleep}" if asleep else ""),
                  "#ff3b30" if rec else C_DIM)
-        modes = {f"{c.get('mode_name') or s['mode']} {c.get('mode_param') or ''}".strip()
-                 for c, s in zip(cams, stat) if s}
-        self.put("mode", "-" if not modes else modes.pop() if len(modes) == 1 else "혼합",
-                 C_YEL if len(modes) > 1 else C_FG)
-        videos = {f"{s['resolution']} / {s['fps']}fps / EIS {s['eis']}" for s in stat if s}
-        self.put("video", "-" if not videos else videos.pop() if len(videos) == 1 else "혼합",
-                 C_YEL if len(videos) > 1 else C_FG)
+        modes = {mode_text(c, s) for c, s in zip(cams, stat) if s}
+        self.put("mode", "-" if not modes else next(iter(modes)) if len(modes) == 1 else "카메라별 다름 ⚠",
+                 C_RED if len(modes) > 1 else C_FG,
+                 tip="\n".join(sorted(modes)) if len(modes) > 1 else "")
+        videos = {video_key(s) for s in stat if s}
+        self.put("video", "-" if not videos else video_text(next(s for s in stat if s)) if len(videos) == 1
+                 else "카메라별 다름 ⚠", C_RED if len(videos) > 1 else C_FG,
+                 tip="\n".join(sorted(videos)) if len(videos) > 1 else "")
         bats = [s["battery"] for s in stat if s]
         self.put("battery", f"최저 {min(bats)}%" if bats else "-",
                  C_RED if bats and min(bats) <= 15 else C_FG)
@@ -535,8 +577,9 @@ class MainWindow(QMainWindow):
                              + (" · 처리 중…" if self.busy else ""))
         self._update_gps(snap.get("gps"))
         self.all_row.update_view(snap["cameras"])
+        mismatch = setting_mismatch(snap["cameras"])
         for c in snap["cameras"]:
-            self.rows[c["id"]].update_view(c)
+            self.rows[c["id"]].update_view(c, mismatch.get(c["id"]))
 
     def _update_gps(self, g: dict | None) -> None:
         if g is None:

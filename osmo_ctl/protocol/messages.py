@@ -233,6 +233,7 @@ class CameraStatus:
             "resolution": RESOLUTIONS.get(self.video_resolution, str(self.video_resolution)),
             "fps": FPS.get(self.fps_idx, self.fps_idx),
             "eis": EIS.get(self.eis_mode, str(self.eis_mode)),
+            "fov_code": self.fov_type,   # no published name table
             "battery": self.battery,
             "sd_remain_mb": self.remain_capacity_mb,
             "sd_remain_time_s": self.remain_time_s,
