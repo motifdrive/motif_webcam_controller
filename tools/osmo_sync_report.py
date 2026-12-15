@@ -9,21 +9,20 @@ video file, the PC time of its first frame, and from that the offsets between
 cameras and how many frames to cut so all cameras start at the same moment.
 
 Cameras are identified by the serial number stored in the video, not by folder
-names. Give --map to name them by their real mounting position.
+names or mounting positions: cameras move between mounts when batteries and SD
+cards are swapped, the serial never changes.
 
 Usage:
-    python3 osmo_sync_report.py SOURCE [-o report.json] [--map positions.json]
+    python3 osmo_sync_report.py SOURCE [-o report.json] [--organize [--apply]]
+    python3 osmo_sync_report.py SOURCE [-o report.json] --undo
 
 SOURCE: a folder with all MP4 files (flat), or with one sub-folder per camera
 (any names, any depth). LRF proxy files are ignored.
 
---map (JSON or TOML) assigns positions to serials, e.g.
-    {"82JXM9K00B734T": "front", "82JXM9P00B7CXJ": "rear", "82JXM9M00B7AAW": "left"}
-or TOML:
-    [[camera]]
-    position = "front"
-    serial = "82JXM9K00B734T"
-The order in the map is the camera order in the report.
+--organize prints a plan to move the files (MP4 + LRF with the same name) into
+    S<nn>_<common start, local>/S<nn>_<serial>_<DJI time>_<no>.MP4
+and files without time marks into _unsynced/<serial>_<original name>. Add --apply to move; nothing moves if any target already exists.
+The moves are kept in the report; --undo puts the files back.
 
 Requirements: Python 3.11+ (3.12 recommended), standard library only (no pip).
 
@@ -36,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import struct
 import sys
@@ -46,8 +46,6 @@ from typing import BinaryIO, Iterator
 
 if sys.version_info < (3, 11):
     sys.exit("Python 3.11 이상이 필요합니다 (3.12 권장). 현재: " + sys.version.split()[0])
-
-import tomllib  # noqa: E402  (3.11+)
 
 TOOL_VERSION = "1.0"
 MIN_EVENTS = 5
@@ -325,28 +323,6 @@ def refine_against(p: Placed, ref: Placed) -> Placed:
                   f"paired:{ref.video.path.name}", p.clock_rate)
 
 
-# ================================================================== positions
-def load_map(path: Path | None) -> dict[str, str]:
-    """serial -> position, in the order given."""
-    if path is None:
-        return {}
-    text = path.read_text(encoding="utf-8")
-    data = tomllib.loads(text) if path.suffix.lower() == ".toml" else json.loads(text)
-    out: dict[str, str] = {}
-    if isinstance(data, dict) and isinstance(data.get("camera"), list):
-        data = data["camera"]
-    if isinstance(data, list):
-        for c in data:
-            if isinstance(c, dict) and c.get("serial"):
-                out[str(c["serial"])] = str(c.get("position") or c.get("id") or c.get("name") or c["serial"])
-    elif isinstance(data, dict):
-        for k, val in data.items():
-            out[str(k)] = str(val)
-    if not out:
-        raise ValueError(f"{path}: serial -> position 항목을 찾지 못했습니다")
-    return out
-
-
 # ================================================================== report
 def _iso(t: float | None, tz=None) -> str | None:
     if t is None:
@@ -361,7 +337,7 @@ def find_videos(src: Path) -> list[Path]:
                   and not p.name.startswith("._"))
 
 
-def build_report(src: Path, positions: dict[str, str], stored_offset_h: float,
+def build_report(src: Path, stored_offset_h: float,
                  progress=lambda msg: None) -> dict:
     skipped, placed = [], []
     for path in find_videos(src):
@@ -390,7 +366,6 @@ def build_report(src: Path, positions: dict[str, str], stored_offset_h: float,
         else:
             groups.append([p])
 
-    order = {s: i for i, s in enumerate(positions)}
     local_tz = datetime.now().astimezone().tzinfo
     sessions = []
     for n, group in enumerate(groups, 1):
@@ -415,7 +390,7 @@ def build_report(src: Path, positions: dict[str, str], stored_offset_h: float,
         ref0 = firsts[ref_serial].frame0
 
         cams = []
-        for s in sorted(by_cam, key=lambda s: (order.get(s, len(order)), s)):
+        for s in sorted(by_cam):
             ps = sorted(by_cam[s], key=lambda p: p.frame0)
             files = []
             for p in ps:
@@ -438,7 +413,6 @@ def build_report(src: Path, positions: dict[str, str], stored_offset_h: float,
                     "frames_with_position": v.frames_with_position,
                 })
             cams.append({
-                "position": positions.get(s),
                 "serial": s,
                 "model": ps[0].video.model,
                 "is_reference": s == ref_serial,
@@ -452,12 +426,11 @@ def build_report(src: Path, positions: dict[str, str], stored_offset_h: float,
             "common_start_pc_utc": _iso(common_start),
             "common_start_pc_local": _iso(common_start, local_tz),
             "common_duration_s": round(max(0.0, common_end - common_start), 3),
-            "reference": positions.get(ref_serial) or ref_serial,
+            "reference": ref_serial,
             "pc_clock_warning": (None if all(abs(p.clock_rate - 1) < 0.01 for p in group) else
                                  "PC 시계 진행 속도가 1에서 벗어남 (예: WSL2). 카메라 간 offset은 영향 없음, "
                                  "PC 절대 시각만 부정확"),
             "cameras": cams,
-            "missing_positions": [pos for s, pos in positions.items() if s not in by_cam],
         })
 
     seen = {p.video.serial for p in placed} | {s.get("serial") for s in skipped}
@@ -473,10 +446,158 @@ def build_report(src: Path, positions: dict[str, str], stored_offset_h: float,
             "spread_ms": "half the interquartile range of the per-mark differences (precision)",
             "frame0_pc": "late by the BLE delivery delay of the push (tens of ms); as accurate as the PC clock",
         },
-        "unmapped_serials": sorted(s for s in seen if s and s not in positions),
+        "serials": sorted(s for s in seen if s),
         "sessions": sessions,
         "skipped": skipped,
     }
+
+
+# ================================================================== organize
+UNSYNCED_DIR = "_unsynced"
+
+
+def _safe(name: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in name) or "unknown"
+
+
+def _core_name(stem: str, label: str) -> str:
+    """Recording time + number from the DJI name (DJI_20261215154738_0001_D -> 20261215154738_0001);
+    a name this tool already gave keeps its core, so a second run gives the same name."""
+    m = re.search(r"(\d{14}_\d{4})", stem)
+    if m:
+        return m.group(1)
+    return re.sub(rf"^S\d+_{re.escape(label)}_", "", stem)
+
+
+def _sidecars(mp4: Path) -> list[Path]:
+    """Files next to the MP4 with the same stem (LRF proxy, ...)."""
+    return sorted(p for p in mp4.parent.iterdir()
+                  if p.is_file() and p != mp4 and p.stem == mp4.stem and not p.name.startswith("._"))
+
+
+def plan_organize(rep: dict, src: Path) -> list[dict]:
+    """Moves (paths relative to src) that put the files into
+    S<nn>_<common start>/S<nn>_<serial>_<DJI time>_<no>.<ext>, unsynced files into
+    _unsynced/<serial>_<original name>. The serial is in the name (and in the video), so
+    there is no folder per camera."""
+    moves: list[dict] = []
+
+    def add(rel: str, dest_dir: Path, new_stem: str | None):
+        mp4 = src / rel
+        for p in [mp4, *_sidecars(mp4)]:
+            name = (new_stem + p.suffix) if new_stem else p.name
+            moves.append({"from": p.relative_to(src).as_posix(), "to": (dest_dir / name).as_posix()})
+
+    for s in rep["sessions"]:
+        start = datetime.fromisoformat(s["common_start_pc_local"]).strftime("%Y%m%d-%H%M%S")
+        tag = f"S{s['session']:02d}"
+        for c in s["cameras"]:
+            label = _safe(c["serial"])
+            for f in c["files"]:
+                core = _core_name(Path(f["file"]).stem, label)
+                add(f["file"], Path(f"{tag}_{start}"), f"{tag}_{label}_{core}")
+    for k in rep["skipped"]:
+        label = _safe(k.get("serial") or "unknown")
+        stem = Path(k["file"]).stem
+        add(k["file"], Path(UNSYNCED_DIR), stem if stem.startswith(label + "_") else f"{label}_{stem}")
+    return [m for m in moves if m["from"] != m["to"]]
+
+
+def check_moves(moves: list[dict], src: Path) -> list[str]:
+    errors = []
+    sources = {m["from"] for m in moves}
+    seen: set[str] = set()
+    for m in moves:
+        if not (src / m["from"]).exists():
+            errors.append(f"원본 없음: {m['from']}")
+        if m["to"].lower() in seen:
+            errors.append(f"같은 대상으로 두 파일: {m['to']}")
+        seen.add(m["to"].lower())
+        if (src / m["to"]).exists() and m["to"] not in sources:
+            errors.append(f"대상이 이미 있음: {m['to']}")
+    return errors
+
+
+def _remove_empty_dirs(dirs: set[Path], root: Path) -> None:
+    for d in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
+        while d != root and root in d.parents:
+            try:
+                d.rmdir()          # only if empty
+            except OSError:
+                break
+            d = d.parent
+
+
+def apply_moves(moves: list[dict], src: Path) -> None:
+    """Rename every file; on failure put back what was moved. Moves through a temporary
+    name, so a file may take a name another file of the plan is leaving."""
+    done: list[tuple[Path, Path]] = []
+    try:
+        staged = []
+        for i, m in enumerate(moves):
+            a, tmp = src / m["from"], src / f"{m['from']}.osmo_tmp{i}"
+            a.rename(tmp)
+            done.append((a, tmp))
+            staged.append((tmp, src / m["to"]))
+        for tmp, b in staged:
+            b.parent.mkdir(parents=True, exist_ok=True)
+            tmp.rename(b)
+            done.append((tmp, b))
+    except OSError:
+        for a, b in reversed(done):
+            try:
+                b.rename(a)
+            except OSError:
+                pass
+        raise
+    _remove_empty_dirs({(src / m["from"]).parent for m in moves}, src)
+
+
+def _entries(rep: dict) -> list[dict]:
+    return [f for s in rep["sessions"] for c in s["cameras"] for f in c["files"]] + rep["skipped"]
+
+
+def compose_moves(prev: list[dict], new: list[dict]) -> list[dict]:
+    """One move per file from its first place to its latest, so a single undo returns
+    files organized over several runs."""
+    to_first = {m["to"]: m["from"] for m in prev}
+    out = {m["from"]: m["to"] for m in prev}
+    for m in new:
+        first = to_first.pop(m["from"], m["from"])
+        out[first] = m["to"]
+    return [{"from": a, "to": b} for a, b in out.items() if a != b]
+
+
+def _mark_originals(rep: dict, moves: list[dict]) -> None:
+    first = {m["to"]: m["from"] for m in moves}
+    for e in _entries(rep):
+        if e["file"] in first:
+            e["original_file"] = first[e["file"]]
+
+
+def undo(report_path: Path, quiet: bool) -> int:
+    rep = json.loads(report_path.read_text(encoding="utf-8"))
+    org = rep.get("organize") or {}
+    if not org.get("applied"):
+        print(f"{report_path}: 적용된 정리 기록이 없습니다", file=sys.stderr)
+        return 2
+    src = Path(org.get("source") or rep["source"])
+    back = [{"from": m["to"], "to": m["from"]} for m in org["moves"]]
+    errors = check_moves(back, src)
+    if errors:
+        print("되돌리기 중단 (아무것도 옮기지 않음):\n  " + "\n  ".join(errors), file=sys.stderr)
+        return 2
+    apply_moves(back, src)
+    mapping = {m["from"]: m["to"] for m in back}
+    for e in _entries(rep):
+        e["file"] = mapping.get(e["file"], e["file"])
+        e.pop("original_file", None)
+    org["applied"] = False
+    org["undone_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    report_path.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not quiet:
+        print(f"{len(back)}개 파일을 원래 위치로 되돌렸습니다. 리포트 갱신: {report_path}")
+    return 0
 
 
 def summary(rep: dict) -> str:
@@ -486,14 +607,11 @@ def summary(rep: dict) -> str:
                      f"공통 길이 {s['common_duration_s']:.1f}s  기준 {s['reference']}")
         for c in s["cameras"]:
             f = c["files"][0]
-            name = c["position"] or "(위치 미지정)"
-            lines.append(f"  {name:<12} {c['serial']:<16} 시작 {c['start_offset_ms']:+8.1f} ms  "
+            lines.append(f"  {c['serial']:<16} 시작 {c['start_offset_ms']:+8.1f} ms  "
                          f"자를 프레임 {f['trim_start_frames']!s:>4}  편차 {f['spread_ms']:5.1f} ms  "
                          f"파일 {len(c['files'])}개 ({f['file']}{' …' if len(c['files']) > 1 else ''})")
-        if s["missing_positions"]:
-            lines.append(f"  없음: {', '.join(s['missing_positions'])}")
-    if rep["unmapped_serials"]:
-        lines.append("\n위치가 지정되지 않은 시리얼 (--map에 추가): " + ", ".join(rep["unmapped_serials"]))
+    if rep["serials"]:
+        lines.append("\n카메라 시리얼: " + ", ".join(rep["serials"]))
     for k in rep["skipped"]:
         lines.append(f"건너뜀: {k['file']}: {k['reason']}")
     return "\n".join(lines)
@@ -503,29 +621,71 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Osmo 녹화 파일 동기화 리포트 (osmo-ctl 시각 송신 기반, 앱 로그 불필요)")
     ap.add_argument("source", type=Path, help="MP4 폴더 (평면 또는 카메라별 하위 폴더)")
     ap.add_argument("-o", "--output", type=Path, help="JSON 리포트 경로 (기본: SOURCE/sync_report.json)")
-    ap.add_argument("--map", type=Path, help="시리얼 -> 실제 위치 매핑 파일 (JSON 또는 TOML)")
     ap.add_argument("--stored-utc-offset", type=float, default=DEFAULT_STORED_UTC_OFFSET_H, metavar="HOURS",
                     help="카메라에 저장된 시각 - UTC (기본 -1: osmo-ctl 송신 규칙)")
     ap.add_argument("-q", "--quiet", action="store_true", help="요약 출력 생략")
+    ap.add_argument("--organize", action="store_true",
+                    help="파일을 S<nn>_<시작시각>/S<nn>_<시리얼>_... 로 정리할 계획 출력 (옮기지 않음)")
+    ap.add_argument("--apply", action="store_true", help="--organize 계획대로 실제로 옮김")
+    ap.add_argument("--undo", action="store_true",
+                    help="리포트(-o 또는 SOURCE/sync_report.json)에 기록된 정리를 되돌림")
     args = ap.parse_args(argv)
+    if args.apply and not args.organize:
+        ap.error("--apply는 --organize와 함께 사용합니다")
 
     src = args.source.expanduser().resolve()
     if not src.exists():
         print(f"경로가 없습니다: {src}", file=sys.stderr)
         return 2
-    try:
-        positions = load_map(args.map)
-    except (OSError, ValueError, tomllib.TOMLDecodeError) as e:
-        print(f"--map 오류: {e}", file=sys.stderr)
-        return 2
-    rep = build_report(src, positions, args.stored_utc_offset,
-                       progress=(lambda m: None) if args.quiet else (lambda m: print(m, file=sys.stderr)))
     out = args.output or ((src if src.is_dir() else src.parent) / "sync_report.json")
-    out.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.undo:
+        return undo(out, args.quiet)
+    if args.organize and not src.is_dir():
+        print("--organize는 폴더에만 사용합니다", file=sys.stderr)
+        return 2
+    rep = build_report(src, args.stored_utc_offset,
+                       progress=(lambda m: None) if args.quiet else (lambda m: print(m, file=sys.stderr)))
     if not args.quiet:
         print(summary(rep))
+    code = 0 if rep["sessions"] else 1
+    prev_moves: list[dict] = []
+    try:
+        prev = json.loads(out.read_text(encoding="utf-8")).get("organize") or {}
+        if prev.get("applied") and Path(prev.get("source", src)) == src:
+            prev_moves = prev["moves"]
+    except (OSError, ValueError, KeyError):
+        pass
+    if prev_moves:
+        rep["organize"] = {"applied": True, "source": str(src), "moves": prev_moves}
+    if args.organize:
+        moves = plan_organize(rep, src)
+        errors = check_moves(moves, src)
+        mp4s = [m for m in moves if m["from"].lower().endswith(".mp4")]
+        print(f"\n정리 계획: MP4 {len(mp4s)}개 (부속 파일 포함 {len(moves)}개)")
+        for m in mp4s:
+            print(f"  {m['from']}  ->  {m['to']}")
+        if not moves:
+            print("  옮길 파일 없음 (이미 정리됨)")
+        if errors:
+            print("정리 중단 (아무것도 옮기지 않음):\n  " + "\n  ".join(errors), file=sys.stderr)
+            code = 2
+        elif moves and args.apply:
+            apply_moves(moves, src)
+            mapping = {m["from"]: m["to"] for m in moves}
+            for e in _entries(rep):
+                e["file"] = mapping.get(e["file"], e["file"])
+            rep["organize"] = {"applied": True, "source": str(src),
+                               "applied_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                               "moves": compose_moves(prev_moves, moves)}
+            print(f"{len(moves)}개 파일을 옮겼습니다. 되돌리기: --undo")
+        elif moves:
+            print("옮기지 않았습니다. 실제로 옮기려면 --apply 를 추가하세요.")
+    if rep.get("organize"):
+        _mark_originals(rep, rep["organize"]["moves"])
+    out.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not args.quiet:
         print(f"\n리포트: {out}")
-    return 0 if rep["sessions"] else 1
+    return code
 
 
 if __name__ == "__main__":

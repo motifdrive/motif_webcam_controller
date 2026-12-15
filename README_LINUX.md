@@ -252,17 +252,40 @@ osmo-ctl align /media/$USER/SD/DCIM/DJI_001     # SD 카드를 바꿔 가며 실
 ### 5-5. 앱 로그 없이 동기화 리포트 만들기 — `tools/osmo_sync_report.py`
 
 녹화 파일만 있으면 됩니다 (Python 3.11+, 표준 라이브러리만 사용, pip 설치 불필요).
-카메라는 폴더 이름이 아니라 영상에 기록된 시리얼로 구분합니다.
+카메라는 폴더 이름이나 장착 위치가 아니라 영상에 기록된 시리얼로 구분합니다 (배터리·SD 카드 교체 때
+카메라 위치가 바뀌어도 시리얼은 그대로이므로). CAR-PC 없이 영상만 있는 PC에서도 실행됩니다.
 
 ```bash
-python3 tools/osmo_sync_report.py /data/rec --map tools/positions.example.json -o report.json
+python3 tools/osmo_sync_report.py /data/rec -o report.json
 ```
 
 - `/data/rec`: MP4가 한 폴더에 모두 있어도 되고, 카메라별 하위 폴더(이름 무관)여도 됩니다.
-- `--map`: 시리얼 → 실제 위치 (JSON `{"시리얼": "front"}` 또는 TOML `[[camera]] position/serial`).
-  없으면 시리얼로 표시하고, 리포트의 `unmapped_serials`에 목록이 나옵니다.
+- 리포트의 `serials`에 발견된 카메라 시리얼 목록이 나옵니다.
 - 시간이 겹치는 파일끼리 세션으로 묶고, 세션마다 카메라별 `offset_ms`, `trim_start_frames`(앞에서 자를
   프레임), 첫 프레임의 PC 시각을 기록합니다.
+
+파일 정리 (세션 폴더로 이동, 시리얼은 파일 이름에, LRF도 함께):
+
+```bash
+python3 tools/osmo_sync_report.py /data/rec --organize          # 계획만 출력
+python3 tools/osmo_sync_report.py /data/rec --organize --apply  # 실제 이동
+python3 tools/osmo_sync_report.py /data/rec --undo              # 원래 위치로 되돌림
+```
+
+```
+/data/rec/
+  S01_20261215-154805/
+    S01_82JXM9K00B734T_20261215154738_0001.MP4 (+ .LRF)
+    S01_82JXM9P00B7CXJ_...
+  _unsynced/82JXM9K00B734T_DJI_...MP4      ← 시각 데이터가 없어 동기화할 수 없는 파일
+  sync_report.json                ← file = 새 경로, original_file = 원래 경로, organize.moves = 이동 기록
+```
+
+- 세션 폴더 이름은 세션의 공통 시작 시각(PC 로컬 시간)입니다.
+- 옮길 자리에 같은 이름의 파일이 하나라도 있으면 아무것도 옮기지 않습니다. 같은 드라이브 안에서 이름만
+  바꾸므로 복사 공간이 들지 않습니다.
+- 정리된 폴더에 다시 실행해도 됩니다 (이미 제자리면 옮기지 않음). `--undo`는 여러 번 정리한 것도 한 번에 처음
+  위치로 되돌립니다.
 
 ## 6. 녹화 로그
 
