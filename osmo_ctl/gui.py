@@ -553,10 +553,6 @@ class MainWindow(QMainWindow):
             text = (f"GPS: {f['quality_name']} · {f['satellites']}위성 · {f['lat']:.6f}, {f['lon']:.6f}"
                     f" · 시각+위치 송신 {g['push_rate_hz']}Hz")
             color = STATE_COLORS["connected"] if f["quality"] in (4, 5) else C_YEL
-        if g and g.get("probe"):
-            text = ("시험 모드 [" + ", ".join(f"{k}={v}" for k, v in g["probe"].items()) + "] · "
-                    + text)
-            color = C_YEL
         self.gps_label.setText(text)
         self.gps_label.setStyleSheet(f"font-size: 13px; margin-left: 16px; color: {color};")
         if g:

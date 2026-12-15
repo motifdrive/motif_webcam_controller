@@ -6,7 +6,8 @@ What is sent:
   system clock, so the video frame where the stored second changes marks a
   known system time.
 - Position: the latest RTK fix while it is valid and fresh; otherwise the
-  position fields are left empty (0) and only the time is sent.
+  position fields are left empty (0) and only the time is sent (with a non-zero
+  satellite count: the camera drops a push with 0 satellites, time included).
 
 Encoding follows DJI's Osmo-GPS-Controller-Demo (logic/gps_logic.c
 gps_push_data): hour + 8 (no wrap, date unchanged), the demo's accuracy
@@ -25,7 +26,7 @@ import logging
 import math
 import struct
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, AsyncIterator
@@ -82,32 +83,6 @@ def encode_gps_push(t: datetime, fix: GpsFix | None = None) -> bytes:
         sats = fix.satellites
     return struct.pack("<iiiiifffIIII", year_month_day, hour_minute_second, *pos,
                        VERTICAL_ACCURACY_MM, HORIZONTAL_ACCURACY_MM, SPEED_ACCURACY_CMS, sats)
-
-
-# ------------------------------------------------------------------ probe (test mode)
-# Which field makes the camera drop a time-only push? Each camera gets one variant
-# so a single recording answers it. Values are deliberately odd so they cannot be
-# mistaken for a real position in the video metadata.
-PROBE_SATELLITES = 10
-PROBE_POSITION = (37.0, 127.0, 10.0)   # lat, lon, alt (m): a fixed fake point
-PROBE_VARIANTS = {
-    "none": "position 0, satellites 0 (dropped by the camera)",
-    "sats": f"position 0, satellites {PROBE_SATELLITES} (= normal time-only push)",
-    "pos": "fake position 37.0/127.0, satellites 0",
-    "full": f"fake position 37.0/127.0, satellites {PROBE_SATELLITES}",
-}
-
-
-def encode_probe(t: datetime, variant: str) -> bytes:
-    if variant not in PROBE_VARIANTS:
-        raise ValueError(f"unknown probe variant {variant!r} (use {', '.join(PROBE_VARIANTS)})")
-    if variant == "none":   # position 0, satellites 0 (the camera drops it)
-        return struct.pack("<iiiiifffIIII", *struct.unpack("<iiiiifffIIII", encode_gps_push(t, None))[:11], 0)
-    lat, lon, alt = PROBE_POSITION if variant in ("pos", "full") else (0.0, 0.0, 0.0)
-    sats = PROBE_SATELLITES if variant in ("sats", "full") else 0
-    fix = GpsFix(time=t, lat=lat, lon=lon, alt=alt, speed_n=0.0, speed_e=0.0,
-                 speed_down=0.0, satellites=sats, quality=0, hdop=0.0)
-    return encode_gps_push(t, fix)
 
 
 # ------------------------------------------------------------------ NMEA
@@ -285,7 +260,6 @@ class GpsConfig:
     rate_hz: float = 5.0          # pushes per second, aligned to whole seconds of the system clock
     fix_timeout: float = 1.0      # s: a fix older than this is not sent (position left empty)
     log_pushes: bool = True       # CSV of every push in log_dir
-    probe: list[str] = field(default_factory=list)  # test mode: variant per camera, in config order
 
 
 class GpsService:
@@ -309,9 +283,6 @@ class GpsService:
         self._writer = None
 
     def start(self) -> None:
-        if self.cfg.probe:
-            log.warning("GPS TEST MODE (probe): %s", ", ".join(
-                f"{k}={v} ({PROBE_VARIANTS[v]})" for k, v in self.probe_variants().items()))
         if not self._tasks:
             loop = asyncio.get_running_loop()
             self._tasks = [loop.create_task(self._read_loop()), loop.create_task(self._push_loop())]
@@ -396,16 +367,9 @@ class GpsService:
         if not cams:
             return
         sent_at = time.time()
-        t = datetime.fromtimestamp(sent_at, timezone.utc)
         fix = self.current_fix()
-        payload = encode_gps_push(t, fix)
-        if self.cfg.probe:
-            variants = self.probe_variants()
-            sent = await asyncio.gather(*(
-                c.push_gps(encode_probe(t, variants[c.id]) if c.id in variants else payload)
-                for c in cams))
-        else:
-            sent = await asyncio.gather(*(c.push_gps(payload) for c in cams))
+        payload = encode_gps_push(datetime.fromtimestamp(sent_at, timezone.utc), fix)
+        sent = await asyncio.gather(*(c.push_gps(payload) for c in cams))
         ok = [c.id for c, s in zip(cams, sent) if s]
         if not ok:
             return
@@ -416,10 +380,6 @@ class GpsService:
         if self.cfg.log_pushes:
             self._log(sent_at, fix, payload, ok)
 
-    def probe_variants(self) -> dict[str, str]:
-        """camera id -> probe variant (cameras beyond the list get the normal push)."""
-        return dict(zip(self.manager.cameras.keys(), self.cfg.probe))
-
     def _log(self, sent_at: float, fix: GpsFix | None, payload: bytes, cams: list[str]) -> None:
         if self._writer is None:
             self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -429,7 +389,7 @@ class GpsService:
             self._writer.writerow([
                 "pc_time", "pc_time_local", "year_month_day", "hour_minute_second", "has_position",
                 "lat_e7", "lon_e7", "alt_mm", "speed_n_ms", "speed_e_ms", "speed_down_ms",
-                "satellites", "quality", "fix_age_s", "rtk_time_utc", "cameras", "probe"])
+                "satellites", "quality", "fix_age_s", "rtk_time_utc", "cameras"])
             log.info("GPS push log: %s", path)
         ymd, hms, lon_e7, lat_e7, alt_mm = struct.unpack_from("<iiiii", payload)
         age = None if self.last_fix_at is None else time.monotonic() - self.last_fix_at
@@ -440,8 +400,7 @@ class GpsService:
             f"{f.speed_n:.3f}" if f else "", f"{f.speed_e:.3f}" if f else "",
             f"{f.speed_down:.3f}" if f else "", struct.unpack_from("<I", payload, 44)[0],
             f.quality if f else (self.parser.last_quality or 0),
-            "" if age is None else f"{age:.2f}", f.time.isoformat() if f else "", " ".join(cams),
-            " ".join(f"{k}={v}" for k, v in self.probe_variants().items()) if self.cfg.probe else ""])
+            "" if age is None else f"{age:.2f}", f.time.isoformat() if f else "", " ".join(cams)])
 
     def describe(self) -> str:
         c = self.cfg
@@ -467,5 +426,4 @@ class GpsService:
             "push_rate_hz": rate,
             "pushes": self.pushes,
             "pushes_with_position": self.pushes_with_pos,
-            "probe": self.probe_variants() if self.cfg.probe else None,
         }

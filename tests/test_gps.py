@@ -177,18 +177,3 @@ async def test_early_wakeup_does_not_double_push(tmp_path, monkeypatch):
     slots = [round(t * 5) for t in times]
     assert len(slots) == len(set(slots)) >= 9
     assert all(t % 0.2 < 0.05 for t in times)  # never before the slot boundary
-
-
-async def test_probe_sends_one_variant_per_camera(tmp_path):
-    from osmo_ctl.gps import PROBE_SATELLITES
-
-    log = tmp_path / "rtk.txt"
-    _write_log(log, n=200)          # a real fix is available but probe overrides it
-    snap, pushes, rows, _ = await _run_service(tmp_path, log, probe=["sats", "pos"])
-    assert snap["probe"] == {"sim1": "sats", "sim2": "pos"}
-    got = {cid: struct.unpack("<iiiiifffIIII", p[-1]) for cid, p in pushes.items()}
-    # fields: ymd, hms, lon, lat, alt, vn, ve, vd, vacc, hacc, sacc, sats
-    assert got["sim1"][2:5] == (0, 0, 0) and got["sim1"][11] == PROBE_SATELLITES
-    assert got["sim2"][2:5] == (1270000000, 370000000, 10000) and got["sim2"][11] == 0
-    assert got["sim1"][:2] == got["sim2"][:2]          # same system time to both
-    assert rows[0]["probe"] == "sim1=sats sim2=pos"

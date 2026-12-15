@@ -67,13 +67,6 @@ def _apply_gps_args(cfg, args) -> None:
         g.baud = args.gps_baud
     if getattr(args, "gps_rate", None):
         g.rate_hz = args.gps_rate
-    if getattr(args, "gps_probe", None):
-        from .gps import PROBE_VARIANTS
-        g.probe = [v.strip() for v in args.gps_probe.split(",") if v.strip()]
-        bad = [v for v in g.probe if v not in PROBE_VARIANTS]
-        if bad:
-            raise SystemExit(f"--gps-probe: unknown variant {bad} (use {', '.join(PROBE_VARIANTS)})")
-        g.enabled = True
     if getattr(args, "no_gps", False):
         g.enabled = False
 
@@ -326,9 +319,6 @@ def main() -> None:
         g.add_argument("--gps-rate", type=float, default=None, metavar="HZ",
                        help="pushes per second (default: [gps] rate_hz)")
         g.add_argument("--no-gps", action="store_true", help="do not push GPS/time to the cameras")
-        g.add_argument("--gps-probe", metavar="V1,V2,...",
-                       help="TEST MODE: send a different push variant to each camera, in config "
-                            "order (none | sats | pos | full), e.g. sats,none,pos")
 
     s = sub.add_parser("app", help="desktop app with embedded API (default)")
     add_common(s)
