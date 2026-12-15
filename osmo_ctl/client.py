@@ -14,7 +14,8 @@ import sys
 import urllib.error
 import urllib.request
 
-DEFAULT_PORT = 8000
+# 8000 is taken on the CAR-PC (motif-athena's driving viewer listens on 0.0.0.0:8000).
+DEFAULT_PORT = 8100
 EXIT_OK, EXIT_FAIL, EXIT_NOT_RUNNING = 0, 1, 2
 
 

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QLabel, QMainWindow, QPlainTextEdit, QPushButton, QSplitter,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
+from .client import DEFAULT_PORT
 from .config import Config
 from .manager import CameraManager
 
@@ -666,7 +667,7 @@ def show_error(message: str) -> None:
     QMessageBox.critical(None, "Osmo Action Controller", message)
 
 
-def run_app(cfg: Config, api_host: str = "127.0.0.1", api_port: int | None = 8000) -> None:
+def run_app(cfg: Config, api_host: str = "127.0.0.1", api_port: int | None = DEFAULT_PORT) -> None:
     import qasync
 
     _select_qt_platform()

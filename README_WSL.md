@@ -92,16 +92,16 @@ usbipd unbind --busid 7-10       # 재부팅이 필요할 수 있음
 ## 4. 실행
 
 ```bash
-.venv/bin/python -m osmo_ctl                   # 앱 (config.toml 자동 검색) + API(:8000)
+.venv/bin/python -m osmo_ctl                   # 앱 (config.toml 자동 검색) + API(:8100)
 .venv/bin/python -m osmo_ctl -v                # 상세 로그(TX/RX 프레임) — 문제 분석용
 .venv/bin/python -m osmo_ctl app --simulate 4  # 카메라 없이 가상 카메라 4대
-.venv/bin/python -m osmo_ctl serve             # 창 없이 서버 + 웹 대시보드 http://localhost:8000/
+.venv/bin/python -m osmo_ctl serve             # 창 없이 서버 + 웹 대시보드 http://localhost:8100/
 ```
 
 - 처음 연결하는 카메라는 **카메라 화면의 승인 팝업**을 60초 안에 눌러야 합니다(카메라당 1회).
 - 명령어로 녹화: `.venv/bin/python -m osmo_ctl start` / `.venv/bin/python -m osmo_ctl stop` / `... status`
-- API로 녹화: `curl -X POST localhost:8000/api/record/start` / `curl -X POST localhost:8000/api/record/stop`
-  (Windows 브라우저에서도 `http://localhost:8000/docs` 로 접근 가능)
+- API로 녹화: `curl -X POST localhost:8100/api/record/start` / `curl -X POST localhost:8100/api/record/stop`
+  (Windows 브라우저에서도 `http://localhost:8100/docs` 로 접근 가능)
 - 녹화 로그: `logs/sessions.jsonl`
 - 화면과 API 사용법은 CAR-PC와 같습니다: [README_LINUX.md](README_LINUX.md)의 3~5장.
 

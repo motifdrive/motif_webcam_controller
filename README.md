@@ -20,7 +20,7 @@ DJI R SDK 프로토콜(ESP32용 C 코드)을 Python으로 옮긴 것입니다.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
-.venv/bin/python -m osmo_ctl app --simulate 4     # 가상 카메라 4대로 앱 + API(:8000)
+.venv/bin/python -m osmo_ctl app --simulate 4     # 가상 카메라 4대로 앱 + API(:8100)
 ```
 
 ## 기능
@@ -65,7 +65,7 @@ osmo-ctl status --json          # 결과를 JSON으로 (스크립트에서 파�
 
 종료 코드: `0` 성공, `1` 일부 카메라 실패, `2` 앱이 실행 중이 아님.
 
-같은 기능의 HTTP API (`127.0.0.1:8000`, 같은 PC 전용):
+같은 기능의 HTTP API (`127.0.0.1:8100`, 같은 PC 전용):
 
 | Method | Path | 설명 |
 |---|---|---|
@@ -81,7 +81,7 @@ osmo-ctl status --json          # 결과를 JSON으로 (스크립트에서 파�
 | GET  | `/api/scan?timeout=5` | 주변 DJI 카메라 검색 |
 | WS   | `/api/events` | 실시간 이벤트(state / status / recording / warning / session) |
 
-전체 명세는 실행 중인 앱의 `http://localhost:8000/docs`.
+전체 명세는 실행 중인 앱의 `http://localhost:8100/docs`.
 
 ## 구조
 

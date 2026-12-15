@@ -11,6 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .client import DEFAULT_PORT
+
 CONFIG_NAME = "config.toml"
 
 
@@ -323,14 +325,14 @@ def main() -> None:
     s = sub.add_parser("app", help="desktop app with embedded API (default)")
     add_common(s)
     s.add_argument("--api-host", default="127.0.0.1")
-    s.add_argument("--api-port", type=int, default=8000)
+    s.add_argument("--api-port", type=int, default=DEFAULT_PORT)
     s.add_argument("--no-api", action="store_true", help="do not serve the HTTP API")
     s.set_defaults(func=cmd_app)
 
     s = sub.add_parser("serve", help="headless API server + web dashboard")
     add_common(s)
     s.add_argument("--host", default="127.0.0.1")
-    s.add_argument("--port", type=int, default=8000)
+    s.add_argument("--port", type=int, default=DEFAULT_PORT)
     s.set_defaults(func=cmd_serve)
 
     s = sub.add_parser("scan", help="find nearby DJI cameras")

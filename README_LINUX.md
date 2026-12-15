@@ -32,6 +32,21 @@ sudo systemctl enable --now bluetooth     # bluetooth 서비스 꺼짐
 sudo apt install libxcb-cursor0           # X11 세션에서 창이 안 뜰 때
 ```
 
+### 소스(.venv)로 설치 — motif-athena / motif-ads 가 도는 CAR-PC
+
+실행 파일 대신 소스 폴더에 `.venv`를 만들어 설치할 수도 있습니다. 코드 갱신이 `git pull` + 스크립트 재실행으로 끝납니다.
+
+```bash
+git clone <저장소> ~/osmo-ctl && cd ~/osmo-ctl
+./scripts/install_venv.sh              # 로그인 시 자동 실행까지: --autostart
+```
+
+- conda base가 자동 활성화되어 있어도 시스템 Python(`/usr/bin/python3`)으로 `.venv`를 만들고, 시스템의 PyQt/PySide2와 섞이지 않게 분리합니다.
+- `osmo-ctl` 명령은 ROS/conda가 넣은 `PYTHONPATH`·`LD_LIBRARY_PATH`를 비우고 실행되므로, athena 스크립트 안에서 호출해도 안전합니다.
+- 설정·로그는 소스 폴더의 `config.toml`, `logs/`를 사용합니다.
+- API 기본 포트는 **8100**입니다. 8000은 athena의 driving viewer가 사용합니다.
+- 갱신: `git pull && ./scripts/install_venv.sh`. 등록 해제: `./scripts/install_venv.sh --uninstall`
+
 ## 2. 카메라 등록 (카메라를 바꿀 때마다)
 
 1. 카메라 전원을 켜고, 화면을 아래로 내려 **설정 → 무선 연결**을 켭니다.
@@ -100,9 +115,9 @@ wake_timeout = 30           # 깨우기 최대 대기(초)
 ```bash
 osmo-ctl                        # 앱 실행 (= osmo-ctl app)
 osmo-ctl app --no-api           # API 없이 앱만
-osmo-ctl app --api-port 9000    # API 포트 변경 (기본 8000, 사용 중이면 API만 꺼지고 앱은 실행)
+osmo-ctl app --api-port 9000    # API 포트 변경 (기본 8100, 사용 중이면 API만 꺼지고 앱은 실행)
 osmo-ctl -v app                 # 상세 로그 (블루투스 송수신 프레임 포함) — 문제 분석용
-osmo-ctl serve                  # 화면 없이 서버로 실행, 웹 대시보드 http://localhost:8000/
+osmo-ctl serve                  # 화면 없이 서버로 실행, 웹 대시보드 http://localhost:8100/
 osmo-ctl scan                   # 카메라 찾기
 osmo-ctl doctor                 # 블루투스 환경 점검
 osmo-ctl app --simulate 4       # 카메라 없이 가상 카메라 4대로 화면/API 확인
@@ -137,23 +152,23 @@ API 포트를 바꿨다면 `--port 9000` 또는 환경변수 `OSMO_CTL_PORT=9000
 
 ### HTTP API로 (프로그램에서 직접 호출)
 
-앱이 켜져 있으면 **같은 PC**에서 `http://localhost:8000` 으로 요청할 수 있습니다. 전체 명세: `http://localhost:8000/docs`
+앱이 켜져 있으면 **같은 PC**에서 `http://localhost:8100` 으로 요청할 수 있습니다. 전체 명세: `http://localhost:8100/docs`
 
 > 보안을 위해 API는 기본적으로 `127.0.0.1`(이 PC 내부)에서만 열립니다. 다른 PC에서 호출해야 하는 경우에만
 > `osmo-ctl app --api-host 0.0.0.0` 으로 실행하세요. 인증이 없으므로 같은 네트워크의 누구나 녹화를 제어할 수 있게 됩니다.
 
 ```bash
 # 전체 카메라 녹화 시작 (label은 세션 로그에 남는 이름, 생략 가능)
-curl -X POST http://localhost:8000/api/record/start -H 'Content-Type: application/json' -d '{"label":"run-01"}'
+curl -X POST http://localhost:8100/api/record/start -H 'Content-Type: application/json' -d '{"label":"run-01"}'
 
 # 전체 녹화 종료
-curl -X POST http://localhost:8000/api/record/stop
+curl -X POST http://localhost:8100/api/record/stop
 
 # 일부 카메라만
-curl -X POST http://localhost:8000/api/record/start -H 'Content-Type: application/json' -d '{"cameras":["front"]}'
+curl -X POST http://localhost:8100/api/record/start -H 'Content-Type: application/json' -d '{"cameras":["front"]}'
 
 # 상태 조회 (연결/녹화 여부/배터리/SD 등)
-curl http://localhost:8000/api/cameras
+curl http://localhost:8100/api/cameras
 ```
 
 | Method | Path | 설명 |
@@ -233,6 +248,21 @@ osmo-ctl align /media/$USER/SD/DCIM/DJI_001     # SD 카드를 바꿔 가며 실
 ```
 
 `logs/gps_push_*.csv`(전송 로그)가 있으면 영상 첫 프레임의 PC 시각도 계산합니다.
+
+### 5-5. 앱 로그 없이 동기화 리포트 만들기 — `tools/osmo_sync_report.py`
+
+녹화 파일만 있으면 됩니다 (Python 3.11+, 표준 라이브러리만 사용, pip 설치 불필요).
+카메라는 폴더 이름이 아니라 영상에 기록된 시리얼로 구분합니다.
+
+```bash
+python3 tools/osmo_sync_report.py /data/rec --map tools/positions.example.json -o report.json
+```
+
+- `/data/rec`: MP4가 한 폴더에 모두 있어도 되고, 카메라별 하위 폴더(이름 무관)여도 됩니다.
+- `--map`: 시리얼 → 실제 위치 (JSON `{"시리얼": "front"}` 또는 TOML `[[camera]] position/serial`).
+  없으면 시리얼로 표시하고, 리포트의 `unmapped_serials`에 목록이 나옵니다.
+- 시간이 겹치는 파일끼리 세션으로 묶고, 세션마다 카메라별 `offset_ms`, `trim_start_frames`(앞에서 자를
+  프레임), 첫 프레임의 PC 시각을 기록합니다.
 
 ## 6. 녹화 로그
 
