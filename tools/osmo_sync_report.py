@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Sync report for DJI Osmo Action recordings made with osmo-ctl (no app logs needed).
+
+While recording, osmo-ctl pushes the PC system time to every camera, right after
+each whole second; the camera stores the latest value in every video frame (the
+"DJI meta" / djmd track). The frame where the stored second changes therefore
+marks a known PC time, in every camera. From these marks this tool computes, per
+video file, the PC time of its first frame, and from that the offsets between
+cameras and how many frames to cut so all cameras start at the same moment.
+
+Cameras are identified by the serial number stored in the video, not by folder
+names. Give --map to name them by their real mounting position.
+
+Usage:
+    python3 osmo_sync_report.py SOURCE [-o report.json] [--map positions.json]
+
+SOURCE: a folder with all MP4 files (flat), or with one sub-folder per camera
+(any names, any depth). LRF proxy files are ignored.
+
+--map (JSON or TOML) assigns positions to serials, e.g.
+    {"82JXM9K00B734T": "front", "82JXM9P00B7CXJ": "rear", "82JXM9M00B7AAW": "left"}
+or TOML:
+    [[camera]]
+    position = "front"
+    serial = "82JXM9K00B734T"
+The order in the map is the camera order in the report.
+
+Requirements: Python 3.11+ (3.12 recommended), standard library only (no pip).
+
+Accuracy: offsets between cameras are typically within one frame (8-17 ms at
+60 fps). The absolute PC time of a frame is later than the true PC time by the
+BLE delivery delay of the push (tens of ms) and is only as good as the PC clock.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import struct
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import BinaryIO, Iterator
+
+if sys.version_info < (3, 11):
+    sys.exit("Python 3.11 이상이 필요합니다 (3.12 권장). 현재: " + sys.version.split()[0])
+
+import tomllib  # noqa: E402  (3.11+)
+
+TOOL_VERSION = "1.0"
+MIN_EVENTS = 5
+# osmo-ctl pushes hour = UTC + 8 (DJI demo convention); the camera stores the
+# pushed hour - 9, i.e. stored time = UTC - 1 h. Change with --stored-utc-offset.
+DEFAULT_STORED_UTC_OFFSET_H = -1.0
+SESSION_GAP_S = 3.0       # files closer than this (in PC time) belong to one session
+
+
+# ================================================================== MP4 / djmd
+def _boxes(buf: bytes, off: int, end: int) -> Iterator[tuple[str, int, int]]:
+    while off + 8 <= end:
+        size, typ = struct.unpack(">I4s", buf[off:off + 8])
+        hdr = 8
+        if size == 1:
+            size = struct.unpack(">Q", buf[off + 8:off + 16])[0]
+            hdr = 16
+        elif size == 0:
+            size = end - off
+        if size < hdr:
+            return
+        yield typ.decode("latin1"), off + hdr, off + size
+        off += size
+
+
+def _find(buf: bytes, off: int, end: int, path: list[str]) -> Iterator[tuple[int, int]]:
+    for t, s, e in _boxes(buf, off, end):
+        if t == path[0]:
+            if len(path) == 1:
+                yield s, e
+            else:
+                yield from _find(buf, s, e, path[1:])
+
+
+def _read_moov(f: BinaryIO) -> bytes:
+    f.seek(0, 2)
+    size = f.tell()
+    off = 0
+    while off + 8 <= size:
+        f.seek(off)
+        h = f.read(16)
+        sz, typ = struct.unpack(">I4s", h[:8])
+        if sz == 1:
+            sz = struct.unpack(">Q", h[8:16])[0]
+        elif sz == 0:
+            sz = size - off
+        if typ == b"moov":
+            f.seek(off)
+            return f.read(sz)
+        if sz < 8:
+            break
+        off += sz
+    raise ValueError("MP4 moov box 없음 (MP4가 아니거나 녹화가 정상 종료되지 않음)")
+
+
+def read_meta_track(path: Path) -> tuple[list[bytes], list[float]] | None:
+    """Samples and presentation times (s) of the djmd track."""
+    with open(path, "rb") as f:
+        moov = _read_moov(f)
+        for ts, te in _find(moov, 8, len(moov), ["trak"]):
+            mdia = next(_find(moov, ts, te, ["mdia"]), None)
+            if mdia is None:
+                continue
+            stbl = next(_find(moov, *mdia, ["minf", "stbl"]), None)
+            stsd = stbl and next(_find(moov, *stbl, ["stsd"]), None)
+            if not stsd or b"djmd" not in moov[stsd[0]:stsd[1]]:
+                continue
+            mdhd = next(_find(moov, *mdia, ["mdhd"]))
+            ver = moov[mdhd[0]]
+            timescale = struct.unpack(">I", moov[mdhd[0] + (20 if ver == 1 else 12):][:4])[0]
+
+            def box(name):
+                return next(_find(moov, *stbl, [name]), None)
+
+            s, _ = box("stsz")
+            fixed, n = struct.unpack(">II", moov[s + 4:s + 12])
+            sizes = [fixed] * n if fixed else list(struct.unpack(f">{n}I", moov[s + 12:s + 12 + 4 * n]))
+            co, big = box("stco"), False
+            if co is None:
+                co, big = box("co64"), True
+            s, _ = co
+            m = struct.unpack(">I", moov[s + 4:s + 8])[0]
+            offsets = struct.unpack(f">{m}{'Q' if big else 'I'}", moov[s + 8:s + 8 + (8 if big else 4) * m])
+            s, _ = box("stsc")
+            k = struct.unpack(">I", moov[s + 4:s + 8])[0]
+            stsc = [struct.unpack(">III", moov[s + 8 + 12 * i:s + 20 + 12 * i]) for i in range(k)]
+            s, _ = box("stts")
+            k = struct.unpack(">I", moov[s + 4:s + 8])[0]
+            times, t = [], 0
+            for i in range(k):
+                count, delta = struct.unpack(">II", moov[s + 8 + 8 * i:s + 16 + 8 * i])
+                for _ in range(count):
+                    times.append(t / timescale)
+                    t += delta
+            samples: list[bytes] = []
+            idx = 0
+            for chunk, base in enumerate(offsets, start=1):
+                per = [spc for first, spc, _ in stsc if first <= chunk][-1]
+                o = base
+                for _ in range(per):
+                    if idx >= n:
+                        break
+                    f.seek(o)
+                    samples.append(f.read(sizes[idx]))
+                    o += sizes[idx]
+                    idx += 1
+            return samples, times[:len(samples)]
+    return None
+
+
+def _varint(b: bytes, i: int) -> tuple[int, int]:
+    r = s = 0
+    while True:
+        c = b[i]
+        i += 1
+        r |= (c & 0x7F) << s
+        s += 7
+        if not c & 0x80:
+            return r, i
+
+
+def _pb_fields(b: bytes) -> Iterator[tuple[int, object]]:
+    i = 0
+    while i < len(b):
+        key, i = _varint(b, i)
+        fn, wt = key >> 3, key & 7
+        if wt == 0:
+            v, i = _varint(b, i)
+        elif wt == 1:
+            v, i = b[i:i + 8], i + 8
+        elif wt == 2:
+            n, i = _varint(b, i)
+            v, i = b[i:i + n], i + n
+        elif wt == 5:
+            v, i = b[i:i + 4], i + 4
+        else:
+            raise ValueError(f"unsupported wire type {wt}")
+        yield fn, v
+
+
+def _pb_get(b: bytes | None, *path: int):
+    for fn, v in _pb_fields(b or b""):
+        if fn == path[0]:
+            return v if len(path) == 1 else _pb_get(v, *path[1:])
+    return None
+
+
+# Field paths in the djmd protobuf (dvtm_ac204.proto, Osmo Action 5 Pro), found by
+# comparing the track with the values osmo-ctl pushed:
+#   1.1.5 serial, 1.1.10 model, 3.4.2.1.2/3 lat/lon (double), 3.4.2.6.1 time string
+@dataclass
+class Video:
+    path: Path
+    serial: str | None = None
+    model: str | None = None
+    fps: float = 0.0
+    duration: float = 0.0
+    frames: int = 0
+    frames_with_time: int = 0
+    frames_with_position: int = 0
+    seconds: dict[str, float] = field(default_factory=dict)   # time string -> video t of first frame showing it
+    positions: dict[str, float] = field(default_factory=dict)  # "lat|lon|time" -> video t
+
+
+def read_video(path: Path) -> Video:
+    track = read_meta_track(path)
+    if track is None:
+        raise ValueError("DJI 메타데이터(djmd) 트랙 없음")
+    samples, times = track
+    v = Video(path, frames=len(samples), duration=times[-1] if times else 0.0)
+    prev_ts = prev_pos = None
+    first = True
+    for t, s in zip(times, samples):
+        try:
+            if v.serial is None:
+                b = _pb_get(s, 1, 1, 5)
+                v.serial = b.decode(errors="replace") if b else None
+                b = _pb_get(s, 1, 1, 10)
+                v.model = b.decode(errors="replace") if b else v.model
+            gps = _pb_get(s, 3, 4, 2)
+            b = _pb_get(_pb_get(gps, 6), 1) if gps else None
+            ts = b.decode(errors="replace") if b else None
+            pos = _pb_get(gps, 1) if gps else None
+            lat_b, lon_b = _pb_get(pos, 2), _pb_get(pos, 3)
+            p = None
+            if lat_b and lon_b:
+                p = (round(struct.unpack("<d", lat_b)[0] * 1e7), round(struct.unpack("<d", lon_b)[0] * 1e7))
+                if p == (0, 0):
+                    p = None
+        except (ValueError, IndexError, struct.error):
+            ts = p = None
+        v.frames_with_time += ts is not None
+        v.frames_with_position += p is not None
+        # The first frame may still show the last value from before the recording
+        # (the camera keeps it); only changes mark the arrival of a push.
+        if not first:
+            if ts and ts != prev_ts:
+                v.seconds.setdefault(ts, round(t, 5))
+            if p and p != prev_pos:
+                v.positions.setdefault(f"{p[0]}|{p[1]}|{ts}", round(t, 5))
+        prev_ts, prev_pos, first = ts, p, False
+    dts = [b - a for a, b in zip(times, times[1:]) if b > a]
+    v.fps = round(1 / statistics.median(dts), 3) if dts else 0.0
+    return v
+
+
+# ================================================================== timing
+def _iqr_half_ms(xs: list[float]) -> float:
+    if len(xs) < 4:
+        return 0.0
+    q = statistics.quantiles(xs, n=4)
+    return round((q[2] - q[0]) / 2 * 1000, 1)
+
+
+@dataclass
+class Placed:
+    video: Video
+    frame0: float           # PC time (epoch s) of the first frame
+    spread_ms: float
+    events: int
+    method: str             # "seconds" | "paired:<file>"
+    clock_rate: float = 1.0  # PC seconds per video second (from the second marks)
+
+    @property
+    def end(self) -> float:
+        return self.frame0 + self.video.duration
+
+
+def _fit(pts: list[tuple[float, float]]) -> tuple[float, float, list[float]]:
+    """Least squares y = a + b x -> (a, b, residuals)."""
+    xs, ys = [x for x, _ in pts], [y for _, y in pts]
+    mx, my = statistics.fmean(xs), statistics.fmean(ys)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    b = sum((x - mx) * (y - my) for x, y in pts) / sxx if sxx else 1.0
+    a = my - b * mx
+    return a, b, [y - (a + b * x) for x, y in pts]
+
+
+def place_absolute(v: Video, stored_offset_h: float) -> Placed | None:
+    """frame0 from the second marks: the frame showing second S appeared just after
+    PC time S (+ BLE delivery delay)."""
+    shift = timedelta(hours=-stored_offset_h)
+    est = []
+    for ts, t in v.seconds.items():
+        try:
+            pc = (datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") + shift).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+        est.append((t, pc))
+    if len(est) < MIN_EVENTS:
+        return None
+    # PC time = frame0 + rate * t. rate is 1 on a good PC clock; fitting it keeps
+    # frame0 right on a drifting one (WSL2). Marks delayed by a busy link or a PC
+    # clock step are dropped as outliers.
+    pts = est
+    for _ in range(5):
+        a, b, res = _fit(pts)
+        sd = statistics.pstdev(res)
+        keep = [p for p, r in zip(pts, res) if abs(r) <= max(3 * sd, 0.02)]
+        if len(keep) == len(pts) or len(keep) < MIN_EVENTS:
+            break
+        pts = keep
+    a, b, res = _fit(pts)
+    return Placed(v, a, _iqr_half_ms(res), len(pts), "seconds", round(b, 5))
+
+
+def refine_against(p: Placed, ref: Placed) -> Placed:
+    """Use the marks both videos recorded: same push, so same PC moment."""
+    diffs = [ref.video.seconds[k] - p.video.seconds[k] for k in p.video.seconds.keys() & ref.video.seconds.keys()]
+    diffs += [ref.video.positions[k] - p.video.positions[k]
+              for k in p.video.positions.keys() & ref.video.positions.keys()]
+    if len(diffs) < MIN_EVENTS:
+        return p
+    return Placed(p.video, ref.frame0 + statistics.median(diffs), _iqr_half_ms(diffs), len(diffs),
+                  f"paired:{ref.video.path.name}", p.clock_rate)
+
+
+# ================================================================== positions
+def load_map(path: Path | None) -> dict[str, str]:
+    """serial -> position, in the order given."""
+    if path is None:
+        return {}
+    text = path.read_text(encoding="utf-8")
+    data = tomllib.loads(text) if path.suffix.lower() == ".toml" else json.loads(text)
+    out: dict[str, str] = {}
+    if isinstance(data, dict) and isinstance(data.get("camera"), list):
+        data = data["camera"]
+    if isinstance(data, list):
+        for c in data:
+            if isinstance(c, dict) and c.get("serial"):
+                out[str(c["serial"])] = str(c.get("position") or c.get("id") or c.get("name") or c["serial"])
+    elif isinstance(data, dict):
+        for k, val in data.items():
+            out[str(k)] = str(val)
+    if not out:
+        raise ValueError(f"{path}: serial -> position 항목을 찾지 못했습니다")
+    return out
+
+
+# ================================================================== report
+def _iso(t: float | None, tz=None) -> str | None:
+    if t is None:
+        return None
+    return datetime.fromtimestamp(t, tz or timezone.utc).isoformat(timespec="milliseconds")
+
+
+def find_videos(src: Path) -> list[Path]:
+    if src.is_file():
+        return [src]
+    return sorted(p for p in src.rglob("*") if p.is_file() and p.suffix.lower() == ".mp4"
+                  and not p.name.startswith("._"))
+
+
+def build_report(src: Path, positions: dict[str, str], stored_offset_h: float,
+                 progress=lambda msg: None) -> dict:
+    skipped, placed = [], []
+    for path in find_videos(src):
+        rel = str(path.relative_to(src)) if src.is_dir() else path.name
+        try:
+            progress(f"읽는 중: {rel}")
+            v = read_video(path)
+        except Exception as e:     # unreadable, not closed, removed SD ...
+            skipped.append({"file": rel, "reason": str(e)})
+            continue
+        p = place_absolute(v, stored_offset_h)
+        if p is None:
+            reason = ("시각 데이터 없음 (녹화 중 osmo-ctl 시각 송신이 없었음)" if v.frames_with_time == 0 else
+                      f"시각 변화가 {len(v.seconds)}개뿐 (녹화가 너무 짧거나, 같은 값이 고정되어 있음: 송신 없음)")
+            skipped.append({"file": rel, "serial": v.serial, "reason": reason})
+            continue
+        placed.append(p)
+
+    # Sessions: files whose PC time spans overlap (split chunks of a long recording
+    # follow each other, so they join the same session).
+    placed.sort(key=lambda p: p.frame0)
+    groups: list[list[Placed]] = []
+    for p in placed:
+        if groups and p.frame0 <= max(q.end for q in groups[-1]) + SESSION_GAP_S:
+            groups[-1].append(p)
+        else:
+            groups.append([p])
+
+    order = {s: i for i, s in enumerate(positions)}
+    local_tz = datetime.now().astimezone().tzinfo
+    sessions = []
+    for n, group in enumerate(groups, 1):
+        by_cam: dict[str, list[Placed]] = {}
+        for p in group:
+            by_cam.setdefault(p.video.serial or "?", []).append(p)
+        # Reference: the camera that started last (all others are trimmed to it).
+        firsts = {s: min(ps, key=lambda p: p.frame0) for s, ps in by_cam.items()}
+        ref_serial = max(firsts, key=lambda s: firsts[s].frame0)
+        ref_files = by_cam[ref_serial]
+        # Refine every other file against the reference file it shares most marks with.
+        for s, ps in by_cam.items():
+            if s == ref_serial:
+                continue
+            for i, p in enumerate(ps):
+                best = max(ref_files, key=lambda r: len(p.video.seconds.keys() & r.video.seconds.keys()))
+                ps[i] = refine_against(p, best)
+        firsts = {s: min(ps, key=lambda p: p.frame0) for s, ps in by_cam.items()}
+        ref_serial = max(firsts, key=lambda s: firsts[s].frame0)   # after refinement
+        common_start = max(p.frame0 for p in firsts.values())
+        common_end = min(max(p.end for p in ps) for ps in by_cam.values())
+        ref0 = firsts[ref_serial].frame0
+
+        cams = []
+        for s in sorted(by_cam, key=lambda s: (order.get(s, len(order)), s)):
+            ps = sorted(by_cam[s], key=lambda p: p.frame0)
+            files = []
+            for p in ps:
+                v = p.video
+                inside = p.frame0 <= common_start < p.end
+                files.append({
+                    "file": str(v.path.relative_to(src)) if src.is_dir() else v.path.name,
+                    "fps": v.fps,
+                    "duration_s": round(v.duration, 3),
+                    "frames": v.frames,
+                    "frame0_pc_utc": _iso(p.frame0),
+                    "frame0_pc_local": _iso(p.frame0, local_tz),
+                    "end_pc_utc": _iso(p.end),
+                    "offset_ms": round((p.frame0 - ref0) * 1000, 1),
+                    "trim_start_frames": round((common_start - p.frame0) * v.fps) if inside else None,
+                    "spread_ms": p.spread_ms,
+                    "marks": p.events,
+                    "method": p.method,
+                    "pc_clock_rate": p.clock_rate,
+                    "frames_with_position": v.frames_with_position,
+                })
+            cams.append({
+                "position": positions.get(s),
+                "serial": s,
+                "model": ps[0].video.model,
+                "is_reference": s == ref_serial,
+                "start_offset_ms": round((ps[0].frame0 - ref0) * 1000, 1),
+                "files": files,
+            })
+        sessions.append({
+            "session": n,
+            "start_pc_utc": _iso(min(p.frame0 for p in group)),
+            "end_pc_utc": _iso(max(p.end for p in group)),
+            "common_start_pc_utc": _iso(common_start),
+            "common_start_pc_local": _iso(common_start, local_tz),
+            "common_duration_s": round(max(0.0, common_end - common_start), 3),
+            "reference": positions.get(ref_serial) or ref_serial,
+            "pc_clock_warning": (None if all(abs(p.clock_rate - 1) < 0.01 for p in group) else
+                                 "PC 시계 진행 속도가 1에서 벗어남 (예: WSL2). 카메라 간 offset은 영향 없음, "
+                                 "PC 절대 시각만 부정확"),
+            "cameras": cams,
+            "missing_positions": [pos for s, pos in positions.items() if s not in by_cam],
+        })
+
+    seen = {p.video.serial for p in placed} | {s.get("serial") for s in skipped}
+    return {
+        "tool": "osmo_sync_report",
+        "version": TOOL_VERSION,
+        "generated_at": datetime.now(local_tz).isoformat(timespec="seconds"),
+        "source": str(src),
+        "time_base": "PC system time pushed by osmo-ctl (whole-second marks stored in the djmd track)",
+        "notes": {
+            "offset_ms": "first frame of this file minus first frame of the reference camera (negative = started earlier)",
+            "trim_start_frames": "frames to cut from the start of this file so every camera starts at common_start",
+            "spread_ms": "half the interquartile range of the per-mark differences (precision)",
+            "frame0_pc": "late by the BLE delivery delay of the push (tens of ms); as accurate as the PC clock",
+        },
+        "unmapped_serials": sorted(s for s in seen if s and s not in positions),
+        "sessions": sessions,
+        "skipped": skipped,
+    }
+
+
+def summary(rep: dict) -> str:
+    lines = []
+    for s in rep["sessions"]:
+        lines.append(f"\n세션 {s['session']}: 공통 시작 {s['common_start_pc_local']}  "
+                     f"공통 길이 {s['common_duration_s']:.1f}s  기준 {s['reference']}")
+        for c in s["cameras"]:
+            f = c["files"][0]
+            name = c["position"] or "(위치 미지정)"
+            lines.append(f"  {name:<12} {c['serial']:<16} 시작 {c['start_offset_ms']:+8.1f} ms  "
+                         f"자를 프레임 {f['trim_start_frames']!s:>4}  편차 {f['spread_ms']:5.1f} ms  "
+                         f"파일 {len(c['files'])}개 ({f['file']}{' …' if len(c['files']) > 1 else ''})")
+        if s["missing_positions"]:
+            lines.append(f"  없음: {', '.join(s['missing_positions'])}")
+    if rep["unmapped_serials"]:
+        lines.append("\n위치가 지정되지 않은 시리얼 (--map에 추가): " + ", ".join(rep["unmapped_serials"]))
+    for k in rep["skipped"]:
+        lines.append(f"건너뜀: {k['file']}: {k['reason']}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Osmo 녹화 파일 동기화 리포트 (osmo-ctl 시각 송신 기반, 앱 로그 불필요)")
+    ap.add_argument("source", type=Path, help="MP4 폴더 (평면 또는 카메라별 하위 폴더)")
+    ap.add_argument("-o", "--output", type=Path, help="JSON 리포트 경로 (기본: SOURCE/sync_report.json)")
+    ap.add_argument("--map", type=Path, help="시리얼 -> 실제 위치 매핑 파일 (JSON 또는 TOML)")
+    ap.add_argument("--stored-utc-offset", type=float, default=DEFAULT_STORED_UTC_OFFSET_H, metavar="HOURS",
+                    help="카메라에 저장된 시각 - UTC (기본 -1: osmo-ctl 송신 규칙)")
+    ap.add_argument("-q", "--quiet", action="store_true", help="요약 출력 생략")
+    args = ap.parse_args(argv)
+
+    src = args.source.expanduser().resolve()
+    if not src.exists():
+        print(f"경로가 없습니다: {src}", file=sys.stderr)
+        return 2
+    try:
+        positions = load_map(args.map)
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as e:
+        print(f"--map 오류: {e}", file=sys.stderr)
+        return 2
+    rep = build_report(src, positions, args.stored_utc_offset,
+                       progress=(lambda m: None) if args.quiet else (lambda m: print(m, file=sys.stderr)))
+    out = args.output or ((src if src.is_dir() else src.parent) / "sync_report.json")
+    out.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not args.quiet:
+        print(summary(rep))
+        print(f"\n리포트: {out}")
+    return 0 if rep["sessions"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
