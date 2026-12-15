@@ -1,12 +1,11 @@
-# Osmo Action Controller 설정 예시
-# 복사해서 사용: cp config.example.toml config.toml
+# Osmo Action Controller 설정
 
 [controller]
 # 카메라에 자신을 알리는 리모컨 ID/MAC.
 # 한 번 페어링한 뒤에 바꾸면 카메라에 승인 팝업이 다시 뜨므로 고정해 두세요.
 device_id = 0x12345678
 mac = "38:34:56:78:9A:BC"
-adapter = "hci0"          # BT 어댑터 (여러 개일 때 지정)
+adapter = "hci0"          # BT 어댑터
 auto_connect = true       # 서버 시작 시 자동 연결 + 끊기면 자동 재연결
 approve_timeout = 60      # 카메라 화면의 연결 승인을 기다리는 시간(초)
 connect_timeout = 20
@@ -23,7 +22,7 @@ log_dir = "logs"          # 녹화 세션 로그(sessions.jsonl) 위치
 # - 위치: RTK가 유효한 위치(RMC A + GGA fix)를 줄 때만 넣고, 없으면 비움
 # 포트 확인 방법: README_LINUX.md "RTK(GPS) 수신 포트 설정" / osmo-ctl gps-check
 [gps]
-enabled = false
+enabled = true
 source = "serial"                # "serial" = RTK UART, "file" = NMEA 로그 재생(시험용)
 port = "/dev/ttyUSB0_mirror"     # RTK NMEA 포트. 다른 프로그램이 쓰는 포트는 복제(mirror) 포트를 지정
 baud = 460800                    # RTK 출력 보드레이트 (복제 포트는 무시됨)
@@ -33,19 +32,20 @@ log_pushes = true                # 보낸 값을 log_dir/gps_push_*.csv 로 기�
 # path = "rtk_log.txt"           # source = "file"일 때 NMEA 로그 경로
 # loop = true                    # source = "file": 끝나면 처음부터 다시 재생
 
-# 카메라 목록: `python -m osmo_ctl scan` 출력 내용을 붙여넣으세요.
-# number는 연결 응답에 넣는 카메라 번호(생략하면 목록 순서대로 1..N).
+# 카메라 목록: `python -m osmo_ctl scan` 결과의 [[camera]] 블록을 아래에 추가.
+# id는 API에서 쓰는 이름이라 위치를 나타내는 이름(front, rear 등)으로 바꿔도 됩니다.
 [[camera]]
-id = "front"
-name = "Front"
-address = "AA:BB:CC:DD:EE:01"
+id = "cam1"
+name = "OsmoAction5ProEF7F"
+address = "58:B8:58:19:EF:80"
 
 [[camera]]
-id = "rear"
-name = "Rear"
-address = "AA:BB:CC:DD:EE:02"
+id = "cam2"
+name = "OsmoAction5ProC9A6"
+address = "58:B8:58:21:C9:A7"
 
-# 하드웨어 없이 섞어서 테스트하려면 시뮬레이터 카메라도 가능합니다.
-# [[camera]]
-# id = "sim1"
-# address = "SIM:1"
+[[camera]]
+id = "cam3"
+name = "OsmoAction5Pro8806"
+address = "58:B8:58:1F:88:07"
+
