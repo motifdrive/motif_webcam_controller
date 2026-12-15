@@ -285,7 +285,32 @@ python3 tools/osmo_sync_report.py /data/rec --undo              # 원래 위치�
 - 옮길 자리에 같은 이름의 파일이 하나라도 있으면 아무것도 옮기지 않습니다. 같은 드라이브 안에서 이름만
   바꾸므로 복사 공간이 들지 않습니다.
 - 정리된 폴더에 다시 실행해도 됩니다 (이미 제자리면 옮기지 않음). `--undo`는 여러 번 정리한 것도 한 번에 처음
-  위치로 되돌립니다.
+  위치로 되돌립니다. (`--trim`으로 만든 영상은 되돌리기 대상이 아닙니다.)
+
+세션 파일 (매번 생성, 세션 폴더 `S01_<시작시각>/` 안):
+
+- `S01_sync.json`: 세션의 카메라별 영상 파일과 **세션 프레임** 대응. 세션 프레임 0 = 모든 카메라의 같은 순간
+  (마지막으로 녹화를 시작한 카메라의 첫 프레임). **파일 프레임 = 세션 프레임 − `first_session_frame`**
+  (음수면 그만큼 앞을 잘라야 맞음). 경로는 JSON 파일 기준 상대 경로.
+- `S01_gps.csv`: 세션 프레임 0부터 **1초에 한 줄**의 GPS (`session_frame, t_s, pc_time_utc, lat, lon, alt_m,
+  age_s`). 녹화 중 osmo-ctl이 카메라로 보낸 GPS/RTK 값이 영상의 메타데이터 트랙에 프레임마다 저장되어 있고,
+  이 파일이 그 값을 꺼낸 것입니다 (모든 카메라에 같은 값). `lat/lon` 빈칸 = 위치 없음(RTK Fix 아님),
+  `age_s` > 1 = 송신이 끊김 (정차 중이어도 1초마다 갱신됨).
+
+맞춘 영상 만들기 (선택, ffmpeg 필요):
+
+```bash
+python3 tools/osmo_sync_report.py /data/rec --trim                       # ffmpeg가 PATH에 있을 때
+python3 tools/osmo_sync_report.py /data/rec --trim --ffmpeg /path/ffmpeg
+```
+
+- 세션마다 카메라별로 `S01_<시작시각>/synced/S01_<시리얼>.MP4` 하나: 세션 프레임 0부터 공통 끝까지, 모든 카메라가
+  같은 프레임 수. 분할된 영상은 이어 붙입니다.
+- 재인코딩 없이 복사만 하므로 빠르고 화질 손실이 없습니다. 자르는 위치가 키프레임(1초 간격) 사이라 MP4 edit
+  list로 정확한 프레임부터 재생되게 합니다 (ffmpeg/OpenCV/VLC 등은 지원, edit list를 무시하는 도구는 최대 1초
+  앞부분이 더 보임).
+- `S01_sync.json`이 잘린 영상을 가리키도록 갱신됩니다 (`trimmed: true`, 원본은 `original_files`).
+- 잘린 영상에는 DJI 메타데이터(GPS)가 없습니다. GPS는 `S01_gps.csv`를 사용하세요.
 
 ## 6. 녹화 로그
 

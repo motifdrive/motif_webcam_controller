@@ -13,7 +13,7 @@ names or mounting positions: cameras move between mounts when batteries and SD
 cards are swapped, the serial never changes.
 
 Usage:
-    python3 osmo_sync_report.py SOURCE [-o report.json] [--organize [--apply]]
+    python3 osmo_sync_report.py SOURCE [-o report.json] [--organize [--apply]] [--trim [--ffmpeg PATH]]
     python3 osmo_sync_report.py SOURCE [-o report.json] --undo
 
 SOURCE: a folder with all MP4 files (flat), or with one sub-folder per camera
@@ -23,6 +23,16 @@ SOURCE: a folder with all MP4 files (flat), or with one sub-folder per camera
     S<nn>_<common start, local>/S<nn>_<serial>_<DJI time>_<no>.MP4
 and files without time marks into _unsynced/<serial>_<original name>. Add --apply to move; nothing moves if any target already exists.
 The moves are kept in the report; --undo puts the files back.
+
+Per session it writes <session folder>/Snn_sync.json (every file on the session
+timeline: session frame 0 = the same moment in all cameras; file frame = session
+frame - first_session_frame) and Snn_gps.csv (one row per second: the GPS/RTK
+values osmo-ctl pushed, read out of the videos).
+
+--trim also cuts, per camera, one video from session frame 0 to the end of the
+common range into <session folder>/synced/ (split files joined; no re-encoding,
+frame exact through an MP4 edit list; needs ffmpeg) and points Snn_sync.json at
+them. The trimmed videos carry no DJI metadata: use Snn_gps.csv.
 
 Requirements: Python 3.11+ (3.12 recommended), standard library only (no pip).
 
@@ -34,8 +44,12 @@ BLE delivery delay of the push (tens of ms) and is only as good as the PC clock.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import os
 import re
+import shutil
+import subprocess
 import statistics
 import struct
 import sys
@@ -53,7 +67,8 @@ MIN_EVENTS = 5
 # pushed hour - 9, i.e. stored time = UTC - 1 h. Change with --stored-utc-offset.
 DEFAULT_STORED_UTC_OFFSET_H = -1.0
 ABS_SPREAD_WARN_MS = 50.0  # absolute fit worse than this: the recording PC clock was stepped
-SESSION_GAP_S = 3.0       # files closer than this (in PC time) belong to one session
+SESSION_GAP_S = 3.0
+SYNCED_DIR = "synced"       # <session folder>/synced/: trimmed videos (--trim)       # files closer than this (in PC time) belong to one session
 
 
 # ================================================================== MP4 / djmd
@@ -196,7 +211,8 @@ def _pb_get(b: bytes | None, *path: int):
 
 # Field paths in the djmd protobuf (dvtm_ac204.proto, Osmo Action 5 Pro), found by
 # comparing the track with the values osmo-ctl pushed:
-#   1.1.5 serial, 1.1.10 model, 3.4.2.1.2/3 lat/lon (double), 3.4.2.6.1 time string
+#   1.1.5 serial, 1.1.10 model, 3.4.2.1.2/3 lat/lon (double), 3.4.2.2 altitude (mm),
+#   3.4.2.6.1 time string
 @dataclass
 class Video:
     path: Path
@@ -209,6 +225,10 @@ class Video:
     frames_with_position: int = 0
     seconds: dict[str, float] = field(default_factory=dict)   # time string -> video t of first frame showing it
     positions: dict[str, float] = field(default_factory=dict)  # "lat|lon|time" -> video t
+    # Per frame: the GPS value the camera held (lat, lon, alt_mm) or None, and the index of
+    # the frame where the latest push arrived (-1: none yet in this file).
+    gps: list[tuple[float, float, int] | None] = field(default_factory=list)
+    last_push: list[int] = field(default_factory=list)
 
 
 def read_video(path: Path) -> Video:
@@ -219,7 +239,8 @@ def read_video(path: Path) -> Video:
     v = Video(path, frames=len(samples), duration=times[-1] if times else 0.0)
     prev_ts = prev_pos = None
     first = True
-    for t, s in zip(times, samples):
+    last = -1
+    for i, (t, s) in enumerate(zip(times, samples)):
         try:
             if v.serial is None:
                 b = _pb_get(s, 1, 1, 5)
@@ -236,8 +257,12 @@ def read_video(path: Path) -> Video:
                 p = (round(struct.unpack("<d", lat_b)[0] * 1e7), round(struct.unpack("<d", lon_b)[0] * 1e7))
                 if p == (0, 0):
                     p = None
+            alt = _pb_get(gps, 2) if p else None
+            if alt is not None and alt >= 1 << 63:     # negative int64 as varint
+                alt -= 1 << 64
         except (ValueError, IndexError, struct.error):
-            ts = p = None
+            ts = p = alt = None
+        v.gps.append((p[0] / 1e7, p[1] / 1e7, alt or 0) if p else None)
         v.frames_with_time += ts is not None
         v.frames_with_position += p is not None
         # The first frame may still show the last value from before the recording
@@ -247,6 +272,9 @@ def read_video(path: Path) -> Video:
                 v.seconds.setdefault(ts, round(t, 5))
             if p and p != prev_pos:
                 v.positions.setdefault(f"{p[0]}|{p[1]}|{ts}", round(t, 5))
+            if (ts and ts != prev_ts) or (p and p != prev_pos):
+                last = i
+        v.last_push.append(last)
         prev_ts, prev_pos, first = ts, p, False
     dts = [b - a for a, b in zip(times, times[1:]) if b > a]
     v.fps = round(1 / statistics.median(dts), 3) if dts else 0.0
@@ -332,10 +360,11 @@ def _iso(t: float | None, tz=None) -> str | None:
 
 
 def find_videos(src: Path) -> list[Path]:
+    """The camera's MP4 files; trimmed copies this tool made (in synced/) are not inputs."""
     if src.is_file():
         return [src]
     return sorted(p for p in src.rglob("*") if p.is_file() and p.suffix.lower() == ".mp4"
-                  and not p.name.startswith("._"))
+                  and not p.name.startswith("._") and SYNCED_DIR not in p.relative_to(src).parts[:-1])
 
 
 def _clock_warning(group: list[Placed]) -> str | None:
@@ -352,8 +381,25 @@ def _clock_warning(group: list[Placed]) -> str | None:
     return ", ".join(problems) + " (예: WSL2에서 녹화). 카메라 간 offset/trim은 영향 없음, PC 절대 시각만 부정확"
 
 
+@dataclass
+class SessionData:
+    """What the session files need beyond the report: the files with their place on the
+    session timeline (session frame 0 = common start, the same moment in every camera)."""
+    info: dict                # the session entry of the report
+    fps: float
+    frames: int               # session length in frames (common range of all cameras)
+    common_start: float       # PC time (epoch s) of session frame 0
+    reference: str
+    cams: dict[str, list[tuple[Placed, int, dict]]]   # serial -> (file, first_session_frame, report entry)
+
+
+def session_dir_name(info: dict) -> str:
+    start = datetime.fromisoformat(info["common_start_pc_local"]).strftime("%Y%m%d-%H%M%S")
+    return f"S{info['session']:02d}_{start}"
+
+
 def build_report(src: Path, stored_offset_h: float,
-                 progress=lambda msg: None) -> dict:
+                 progress=lambda msg: None) -> tuple[dict, list[SessionData]]:
     skipped, placed = [], []
     for path in find_videos(src):
         rel = path.relative_to(src).as_posix() if src.is_dir() else path.name
@@ -383,6 +429,7 @@ def build_report(src: Path, stored_offset_h: float,
 
     local_tz = datetime.now().astimezone().tzinfo
     sessions = []
+    data: list[SessionData] = []
     for n, group in enumerate(groups, 1):
         by_cam: dict[str, list[Placed]] = {}
         for p in group:
@@ -404,13 +451,16 @@ def build_report(src: Path, stored_offset_h: float,
         common_end = min(max(p.end for p in ps) for ps in by_cam.values())
         ref0 = firsts[ref_serial].frame0
 
+        fps = firsts[ref_serial].video.fps
         cams = []
+        placed_files: dict[str, list[tuple[Placed, int, dict]]] = {}
         for s in sorted(by_cam):
             ps = sorted(by_cam[s], key=lambda p: p.frame0)
             files = []
             for p in ps:
                 v = p.video
                 inside = p.frame0 <= common_start < p.end
+                first_frame = round((p.frame0 - common_start) * fps)
                 files.append({
                     "file": v.path.relative_to(src).as_posix() if src.is_dir() else v.path.name,
                     "fps": v.fps,
@@ -426,7 +476,9 @@ def build_report(src: Path, stored_offset_h: float,
                     "method": p.method,
                     "pc_clock_rate": p.clock_rate,
                     "frames_with_position": v.frames_with_position,
+                    "first_session_frame": first_frame,
                 })
+                placed_files.setdefault(s, []).append((p, first_frame, files[-1]))
             cams.append({
                 "serial": s,
                 "model": ps[0].video.model,
@@ -434,17 +486,21 @@ def build_report(src: Path, stored_offset_h: float,
                 "start_offset_ms": round((ps[0].frame0 - ref0) * 1000, 1),
                 "files": files,
             })
+        duration = max(0.0, common_end - common_start)
         sessions.append({
             "session": n,
             "start_pc_utc": _iso(min(p.frame0 for p in group)),
             "end_pc_utc": _iso(max(p.end for p in group)),
             "common_start_pc_utc": _iso(common_start),
             "common_start_pc_local": _iso(common_start, local_tz),
-            "common_duration_s": round(max(0.0, common_end - common_start), 3),
+            "common_duration_s": round(duration, 3),
             "reference": ref_serial,
             "pc_clock_warning": _clock_warning(group),
             "cameras": cams,
         })
+        sessions[-1]["folder"] = session_dir_name(sessions[-1])
+        data.append(SessionData(sessions[-1], fps, int(duration * fps + 1e-6), common_start, ref_serial,
+                                placed_files))
 
     seen = {p.video.serial for p in placed} | {s.get("serial") for s in skipped}
     return {
@@ -456,13 +512,14 @@ def build_report(src: Path, stored_offset_h: float,
         "notes": {
             "offset_ms": "first frame of this file minus first frame of the reference camera (negative = started earlier)",
             "trim_start_frames": "frames to cut from the start of this file so every camera starts at common_start",
+            "first_session_frame": "session frame of this file's first frame (file frame = session frame - this)",
             "spread_ms": "half the interquartile range of the per-mark differences (precision)",
             "frame0_pc": "late by the BLE delivery delay of the push (tens of ms); as accurate as the PC clock",
         },
         "serials": sorted(s for s in seen if s),
         "sessions": sessions,
         "skipped": skipped,
-    }
+    }, data
 
 
 # ================================================================== organize
@@ -502,13 +559,12 @@ def plan_organize(rep: dict, src: Path) -> list[dict]:
             moves.append({"from": p.relative_to(src).as_posix(), "to": (dest_dir / name).as_posix()})
 
     for s in rep["sessions"]:
-        start = datetime.fromisoformat(s["common_start_pc_local"]).strftime("%Y%m%d-%H%M%S")
         tag = f"S{s['session']:02d}"
         for c in s["cameras"]:
             label = _safe(c["serial"])
             for f in c["files"]:
                 core = _core_name(Path(f["file"]).stem, label)
-                add(f["file"], Path(f"{tag}_{start}"), f"{tag}_{label}_{core}")
+                add(f["file"], Path(s["folder"]), f"{tag}_{label}_{core}")
     for k in rep["skipped"]:
         label = _safe(k.get("serial") or "unknown")
         stem = Path(k["file"]).stem
@@ -601,6 +657,9 @@ def undo(report_path: Path, src: Path, quiet: bool) -> int:
         return 2
     apply_moves(back, src)
     mapping = {m["from"]: m["to"] for m in back}
+    for j in rep.get("session_files", []):
+        if (src / j).exists():
+            _update_session_json(src / j, src, mapping)
     for e in _entries(rep):
         f = e["file"].replace("\\", "/")
         e["file"] = mapping.get(f, f)
@@ -611,6 +670,189 @@ def undo(report_path: Path, src: Path, quiet: bool) -> int:
     if not quiet:
         print(f"{len(back)}개 파일을 원래 위치로 되돌렸습니다. 리포트 갱신: {report_path}")
     return 0
+
+
+# ================================================================== session files
+GPS_STEP_S = 1.0           # one GPS row per second of the session
+GPS_COLUMNS = {
+    "session_frame": "frame on the session timeline (0 = common start); file frame = session_frame - first_session_frame",
+    "t_s": "seconds from session frame 0",
+    "pc_time_utc": "PC time of the frame (as accurate as the recording PC clock, see pc_clock_warning)",
+    "lat": "latitude (deg), empty = no position (no RTK fix, or no data)",
+    "lon": "longitude (deg)",
+    "alt_m": "altitude (m)",
+    "age_s": "seconds since the latest GPS push reached the camera; > 1 s = pushes stopped "
+             "(standing still still refreshes every second); empty = unknown",
+}
+
+
+def _rel(path: Path, base: Path) -> str:
+    return Path(os.path.relpath(path, base)).as_posix()
+
+
+def gps_rows(sd: SessionData) -> list[dict]:
+    """The GPS value every camera held, once per second from session frame 0. All cameras
+    store the same pushes; the reference camera is read first, the others fill its gaps."""
+    order = [sd.reference] + [s for s in sorted(sd.cams) if s != sd.reference]
+    rows = []
+    k = 0
+    while (n := round(k * GPS_STEP_S * sd.fps)) < sd.frames:
+        k += 1
+        best = None                         # (gps, age_s)
+        for serial in order:
+            for i, (p, first, _) in enumerate(sd.cams[serial]):
+                v, local = p.video, n - first
+                if not 0 <= local < len(v.gps):
+                    continue
+                last = v.last_push[local]
+                if last >= 0:
+                    best = (v.gps[local], (local - last) / v.fps)
+                elif i > 0 and best is None:   # continued file: value carried over, age unknown
+                    best = (v.gps[local], None)
+            if best and best[1] is not None:
+                break
+        g, age = best if best else (None, None)
+        rows.append({
+            "session_frame": n,
+            "t_s": f"{n / sd.fps:.3f}",
+            "pc_time_utc": _iso(sd.common_start + n / sd.fps),
+            "lat": f"{g[0]:.7f}" if g else "",
+            "lon": f"{g[1]:.7f}" if g else "",
+            "alt_m": f"{g[2] / 1000:.3f}" if g else "",
+            "age_s": f"{age:.3f}" if age is not None else "",
+        })
+    return rows
+
+
+def write_session_files(src: Path, sd: SessionData, trimmed: dict[str, Path] | None) -> Path:
+    """<session folder>/Snn_sync.json + Snn_gps.csv. trimmed: serial -> synced video made by
+    --trim in this run; without it, synced videos of an earlier --trim are kept if present."""
+    info = sd.info
+    tag = f"S{info['session']:02d}"
+    folder = src / info["folder"]
+    folder.mkdir(exist_ok=True)
+    json_path, csv_path = folder / f"{tag}_sync.json", folder / f"{tag}_gps.csv"
+
+    rows = gps_rows(sd)
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(GPS_COLUMNS))
+        w.writeheader()
+        w.writerows(rows)
+
+    if trimmed is None:                      # keep an earlier --trim if its videos still exist
+        try:
+            old = json.loads(json_path.read_text(encoding="utf-8"))
+            if old.get("trimmed"):
+                prev = {c["serial"]: folder / c["files"][0]["file"] for c in old["cameras"]}
+                if set(prev) == set(sd.cams) and all(p.exists() for p in prev.values()):
+                    trimmed = prev
+        except (OSError, ValueError, KeyError, IndexError):
+            pass
+
+    cams = []
+    for serial in sorted(sd.cams):
+        originals = [{"file": _rel(src / e["file"], folder), "first_session_frame": first, "frames": p.video.frames}
+                     for p, first, e in sd.cams[serial]]
+        cam = {"serial": serial, "model": sd.cams[serial][0][0].video.model}
+        if trimmed:
+            cam["files"] = [{"file": _rel(trimmed[serial], folder), "first_session_frame": 0, "frames": sd.frames}]
+            cam["original_files"] = originals
+        else:
+            cam["files"] = originals
+        cams.append(cam)
+
+    doc = {
+        "tool": "osmo_sync_report",
+        "version": TOOL_VERSION,
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "session": info["session"],
+        "fps": sd.fps,
+        "frames": sd.frames,
+        "duration_s": round(sd.frames / sd.fps, 3),
+        "frame0_pc_utc": info["common_start_pc_utc"],
+        "frame0_pc_local": info["common_start_pc_local"],
+        "pc_clock_warning": info["pc_clock_warning"],
+        "reference": sd.reference,
+        "trimmed": bool(trimmed),
+        "how_to_use": [
+            "Session frame 0 is the same moment in every camera (the moment the last camera started).",
+            "Frame in a video file = session frame - first_session_frame of that file "
+            "(first_session_frame < 0: the file starts before session frame 0, cut those frames to align).",
+            "trimmed = true: files are the cut videos (they start at session frame 0 and are all "
+            f"{sd.frames} frames long); the camera files they were cut from are in original_files.",
+            f"GPS: {csv_path.name}, one row per second from session frame 0. The cameras store in every "
+            "frame the GPS/RTK values osmo-ctl sent them while recording; this file is that data, "
+            "read out of the videos (the same for every camera). Trimmed videos no longer carry it.",
+            "Paths are relative to this file.",
+        ],
+        "gps_csv": csv_path.name,
+        "gps_columns": GPS_COLUMNS,
+        "cameras": cams,
+    }
+    json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    return json_path
+
+
+def find_ffmpeg(given: str | None) -> str:
+    exe = given or shutil.which("ffmpeg")
+    if not exe or not (Path(exe).exists() or shutil.which(exe)):
+        raise FileNotFoundError("ffmpeg를 찾을 수 없습니다 (PATH에 추가하거나 --ffmpeg 로 지정)")
+    return exe
+
+
+def trim_session(src: Path, sd: SessionData, ffmpeg: str, progress=lambda m: None) -> dict[str, Path]:
+    """One video per camera from session frame 0 to the end of the common range: the
+    camera's files joined (split recordings) and cut without re-encoding. The cut lands
+    between key frames (one per second), so ffmpeg keeps the frames from the key frame
+    before and writes an MP4 edit list that starts playback at the exact frame."""
+    folder = src / sd.info["folder"] / SYNCED_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    tag = f"S{sd.info['session']:02d}"
+    out: dict[str, Path] = {}
+    for serial in sorted(sd.cams):
+        files = sorted(sd.cams[serial], key=lambda x: x[1])
+        # ffmpeg keeps the frames whose time is >= start and < start + dur: start just
+        # before the first session frame, end just before the frame after the last one.
+        start = max(0.0, -files[0][1] / sd.fps - 0.0005)
+        dur = sd.frames / sd.fps - 0.001
+        dst = folder / f"{tag}_{_safe(serial)}.MP4"
+        tmp = dst.with_name(dst.stem + ".part.mp4")
+        cmd = [ffmpeg, "-v", "error", "-y"]
+        lst = None
+        if len(files) > 1:
+            lst = folder / f".{tag}_{_safe(serial)}_concat.txt"
+            lst.write_text("".join("file '" + str((src / e['file']).resolve()).replace("'", r"'\''") + "'\n"
+                                   for _, _, e in files), encoding="utf-8")
+            cmd += ["-f", "concat", "-safe", "0", "-ss", f"{start:.6f}", "-i", str(lst)]
+        else:
+            cmd += ["-ss", f"{start:.6f}", "-i", str(src / files[0][2]["file"])]
+        cmd += ["-t", f"{dur:.6f}", "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(tmp)]
+        progress(f"자르는 중: {dst.relative_to(src).as_posix()}")
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"ffmpeg 실패 ({dst.name}): {r.stderr.strip()[-500:]}")
+            os.replace(tmp, dst)
+        finally:
+            if lst:
+                lst.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
+        out[serial] = dst
+    return out
+
+
+def _update_session_json(json_path: Path, src: Path, mapping: dict[str, str]) -> None:
+    """Rewrite the file paths of a session JSON after files moved (paths in mapping are
+    relative to src, those in the JSON relative to the JSON)."""
+    doc = json.loads(json_path.read_text(encoding="utf-8"))
+    base = json_path.parent
+    for c in doc.get("cameras", []):
+        for key in ("files", "original_files"):
+            for f in c.get(key, []):
+                old = _rel(base / f["file"], src)
+                if old in mapping:
+                    f["file"] = _rel(src / mapping[old], base)
+    json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def summary(rep: dict) -> str:
@@ -642,6 +884,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--apply", action="store_true", help="--organize 계획대로 실제로 옮김")
     ap.add_argument("--undo", action="store_true",
                     help="리포트(-o 또는 SOURCE/sync_report.json)에 기록된 정리를 되돌림")
+    ap.add_argument("--trim", action="store_true",
+                    help="세션마다 카메라별로 맞춘 영상을 <세션 폴더>/synced/ 에 만듦 (ffmpeg 필요, 재인코딩 없음)")
+    ap.add_argument("--ffmpeg", metavar="PATH", help="ffmpeg 실행 파일 (기본: PATH에서 찾음)")
     args = ap.parse_args(argv)
     if args.apply and not args.organize:
         ap.error("--apply는 --organize와 함께 사용합니다")
@@ -653,11 +898,19 @@ def main(argv: list[str] | None = None) -> int:
     out = args.output or ((src if src.is_dir() else src.parent) / "sync_report.json")
     if args.undo:
         return undo(out, src, args.quiet)
-    if args.organize and not src.is_dir():
-        print("--organize는 폴더에만 사용합니다", file=sys.stderr)
+    if (args.organize or args.trim) and not src.is_dir():
+        print("--organize/--trim은 폴더에만 사용합니다", file=sys.stderr)
         return 2
-    rep = build_report(src, args.stored_utc_offset,
-                       progress=(lambda m: None) if args.quiet else (lambda m: print(m, file=sys.stderr)))
+    ffmpeg = None
+    if args.trim:
+        try:
+            ffmpeg = find_ffmpeg(args.ffmpeg)
+        except FileNotFoundError as e:
+            print(e, file=sys.stderr)
+            return 2
+    progress = (lambda m: None) if args.quiet else (lambda m: print(m, file=sys.stderr))
+    rep, data = build_report(src, args.stored_utc_offset,
+                       progress=progress)
     if not args.quiet:
         print(summary(rep))
     code = 0 if rep["sessions"] else 1
@@ -697,6 +950,19 @@ def main(argv: list[str] | None = None) -> int:
             print("옮기지 않았습니다. 실제로 옮기려면 --apply 를 추가하세요.")
     if rep.get("organize"):
         _mark_originals(rep, rep["organize"]["moves"])
+    if src.is_dir() and code != 2:
+        # Per session: Snn_sync.json (files on the session timeline) + Snn_gps.csv, and with
+        # --trim the cut videos. After the moves, so the paths are the final ones.
+        rep["session_files"] = []
+        for sd in data:
+            trimmed = trim_session(src, sd, ffmpeg, progress) if ffmpeg else None
+            j = write_session_files(src, sd, trimmed)
+            rep["session_files"].append(j.relative_to(src).as_posix())
+            sd.info["sync_json"] = rep["session_files"][-1]
+        if not args.quiet and data:
+            print(f"\n세션 파일 ({'맞춘 영상 포함' if ffmpeg else '영상 그대로'}):")
+            for j in rep["session_files"]:
+                print(f"  {j}  (+ {Path(j).name.replace('_sync.json', '_gps.csv')})")
     out.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
     if not args.quiet:
         print(f"\n리포트: {out}")
