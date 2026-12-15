@@ -86,7 +86,18 @@ else
 fi
 
 echo "[4/4] 어댑터 전원 켜기 + 깨우기 광고 설정"
-bluetoothctl power on
+# bluetoothd 재시작 직후엔 AutoEnable이 스스로 전원을 켜는 중이라 'power on'이
+# org.bluez.Error.Busy로 실패할 수 있다 → 이미 켜졌는지 보고, 아니면 잠시 후 재시도
+is_powered() { bluetoothctl show 2>/dev/null | grep -q 'Powered: yes'; }
+for attempt in $(seq 1 10); do
+  is_powered && break
+  bluetoothctl power on >/dev/null 2>&1 || true
+  sleep 1
+done
+if ! is_powered; then
+  echo "어댑터 전원을 켜지 못했습니다. 'bluetoothctl power on' 을 직접 실행해 보세요."
+  exit 1
+fi
 "$(dirname "${BASH_SOURCE[0]}")/bt_enable_experimental.sh"
 bluetoothctl show | grep -E "Controller|Name|Powered"
 echo "완료. 확인: .venv/bin/python -m osmo_ctl doctor"
