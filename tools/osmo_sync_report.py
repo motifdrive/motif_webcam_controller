@@ -52,6 +52,7 @@ MIN_EVENTS = 5
 # osmo-ctl pushes hour = UTC + 8 (DJI demo convention); the camera stores the
 # pushed hour - 9, i.e. stored time = UTC - 1 h. Change with --stored-utc-offset.
 DEFAULT_STORED_UTC_OFFSET_H = -1.0
+ABS_SPREAD_WARN_MS = 50.0  # absolute fit worse than this: the recording PC clock was stepped
 SESSION_GAP_S = 3.0       # files closer than this (in PC time) belong to one session
 
 
@@ -337,11 +338,25 @@ def find_videos(src: Path) -> list[Path]:
                   and not p.name.startswith("._"))
 
 
+def _clock_warning(group: list[Placed]) -> str | None:
+    """The PC clock of the recording PC, seen through the second marks. WSL2 runs ~8 % slow
+    and is stepped back every ~35 s: the marks then form a saw tooth around the fit."""
+    abs_spread = max((p.spread_ms for p in group if p.method == "seconds"), default=0.0)
+    problems = []
+    if any(abs(p.clock_rate - 1) >= 0.01 for p in group):
+        problems.append("PC 시계 진행 속도가 1에서 벗어남")
+    if abs_spread > ABS_SPREAD_WARN_MS:
+        problems.append(f"PC 시각 표식이 직선에서 크게 벗어남 (편차 {abs_spread:.0f} ms, 시계가 중간에 보정됨)")
+    if not problems:
+        return None
+    return ", ".join(problems) + " (예: WSL2에서 녹화). 카메라 간 offset/trim은 영향 없음, PC 절대 시각만 부정확"
+
+
 def build_report(src: Path, stored_offset_h: float,
                  progress=lambda msg: None) -> dict:
     skipped, placed = [], []
     for path in find_videos(src):
-        rel = str(path.relative_to(src)) if src.is_dir() else path.name
+        rel = path.relative_to(src).as_posix() if src.is_dir() else path.name
         try:
             progress(f"읽는 중: {rel}")
             v = read_video(path)
@@ -397,7 +412,7 @@ def build_report(src: Path, stored_offset_h: float,
                 v = p.video
                 inside = p.frame0 <= common_start < p.end
                 files.append({
-                    "file": str(v.path.relative_to(src)) if src.is_dir() else v.path.name,
+                    "file": v.path.relative_to(src).as_posix() if src.is_dir() else v.path.name,
                     "fps": v.fps,
                     "duration_s": round(v.duration, 3),
                     "frames": v.frames,
@@ -427,9 +442,7 @@ def build_report(src: Path, stored_offset_h: float,
             "common_start_pc_local": _iso(common_start, local_tz),
             "common_duration_s": round(max(0.0, common_end - common_start), 3),
             "reference": ref_serial,
-            "pc_clock_warning": (None if all(abs(p.clock_rate - 1) < 0.01 for p in group) else
-                                 "PC 시계 진행 속도가 1에서 벗어남 (예: WSL2). 카메라 간 offset은 영향 없음, "
-                                 "PC 절대 시각만 부정확"),
+            "pc_clock_warning": _clock_warning(group),
             "cameras": cams,
         })
 
@@ -575,13 +588,12 @@ def _mark_originals(rep: dict, moves: list[dict]) -> None:
             e["original_file"] = first[e["file"]]
 
 
-def undo(report_path: Path, quiet: bool) -> int:
+def undo(report_path: Path, src: Path, quiet: bool) -> int:
     rep = json.loads(report_path.read_text(encoding="utf-8"))
     org = rep.get("organize") or {}
     if not org.get("applied"):
         print(f"{report_path}: 적용된 정리 기록이 없습니다", file=sys.stderr)
         return 2
-    src = Path(org.get("source") or rep["source"])
     back = [{"from": m["to"], "to": m["from"]} for m in org["moves"]]
     errors = check_moves(back, src)
     if errors:
@@ -590,7 +602,8 @@ def undo(report_path: Path, quiet: bool) -> int:
     apply_moves(back, src)
     mapping = {m["from"]: m["to"] for m in back}
     for e in _entries(rep):
-        e["file"] = mapping.get(e["file"], e["file"])
+        f = e["file"].replace("\\", "/")
+        e["file"] = mapping.get(f, f)
         e.pop("original_file", None)
     org["applied"] = False
     org["undone_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -639,7 +652,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     out = args.output or ((src if src.is_dir() else src.parent) / "sync_report.json")
     if args.undo:
-        return undo(out, args.quiet)
+        return undo(out, src, args.quiet)
     if args.organize and not src.is_dir():
         print("--organize는 폴더에만 사용합니다", file=sys.stderr)
         return 2
@@ -651,8 +664,10 @@ def main(argv: list[str] | None = None) -> int:
     prev_moves: list[dict] = []
     try:
         prev = json.loads(out.read_text(encoding="utf-8")).get("organize") or {}
-        if prev.get("applied") and Path(prev.get("source", src)) == src:
-            prev_moves = prev["moves"]
+        if prev.get("applied"):
+            # Moves whose file is still where they put it (the report may come from the
+            # same folder seen from another OS: D:\\x vs /mnt/d/x).
+            prev_moves = [m for m in prev["moves"] if (src / m["to"]).exists()]
     except (OSError, ValueError, KeyError):
         pass
     if prev_moves:
