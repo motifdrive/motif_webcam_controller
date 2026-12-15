@@ -19,8 +19,9 @@ Usage:
 SOURCE: a folder with all MP4 files (flat), or with one sub-folder per camera
 (any names, any depth). LRF proxy files are ignored.
 
---organize prints a plan to move the files (MP4 + LRF with the same name) into
+--organize prints a plan to move the files into
     S<nn>_<common start, local>/S<nn>_<serial>_<DJI time>_<no>.MP4
+their LRF proxies into _unsynced/lrf/ (a session folder holds only what is shared)
 and files without time marks into _unsynced/<serial>_<original name>. Add --apply to move; nothing moves if any target already exists.
 The moves are kept in the report; --undo puts the files back.
 
@@ -524,6 +525,7 @@ def build_report(src: Path, stored_offset_h: float,
 
 # ================================================================== organize
 UNSYNCED_DIR = "_unsynced"
+LRF_DIR = "lrf"             # _unsynced/lrf/: LRF proxies of the synced videos (not shared)
 
 
 def _safe(name: str) -> str:
@@ -549,14 +551,16 @@ def plan_organize(rep: dict, src: Path) -> list[dict]:
     """Moves (paths relative to src) that put the files into
     S<nn>_<common start>/S<nn>_<serial>_<DJI time>_<no>.<ext>, unsynced files into
     _unsynced/<serial>_<original name>. The serial is in the name (and in the video), so
-    there is no folder per camera."""
+    there is no folder per camera. The LRF proxies of synced files go to _unsynced/lrf/:
+    a session folder holds only what is shared (videos, Snn_sync.json, Snn_gps.csv)."""
     moves: list[dict] = []
 
-    def add(rel: str, dest_dir: Path, new_stem: str | None):
+    def add(rel: str, dest_dir: Path, new_stem: str | None, proxy_dir: Path | None = None):
         mp4 = src / rel
         for p in [mp4, *_sidecars(mp4)]:
             name = (new_stem + p.suffix) if new_stem else p.name
-            moves.append({"from": p.relative_to(src).as_posix(), "to": (dest_dir / name).as_posix()})
+            d = proxy_dir if proxy_dir and p.suffix.lower() == ".lrf" else dest_dir
+            moves.append({"from": p.relative_to(src).as_posix(), "to": (d / name).as_posix()})
 
     for s in rep["sessions"]:
         tag = f"S{s['session']:02d}"
@@ -564,7 +568,7 @@ def plan_organize(rep: dict, src: Path) -> list[dict]:
             label = _safe(c["serial"])
             for f in c["files"]:
                 core = _core_name(Path(f["file"]).stem, label)
-                add(f["file"], Path(s["folder"]), f"{tag}_{label}_{core}")
+                add(f["file"], Path(s["folder"]), f"{tag}_{label}_{core}", Path(UNSYNCED_DIR) / LRF_DIR)
     for k in rep["skipped"]:
         label = _safe(k.get("serial") or "unknown")
         stem = Path(k["file"]).stem

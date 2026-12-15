@@ -264,7 +264,7 @@ python3 tools/osmo_sync_report.py /data/rec -o report.json
 - 시간이 겹치는 파일끼리 세션으로 묶고, 세션마다 카메라별 `offset_ms`, `trim_start_frames`(앞에서 자를
   프레임), 첫 프레임의 PC 시각을 기록합니다.
 
-파일 정리 (세션 폴더로 이동, 시리얼은 파일 이름에, LRF도 함께):
+파일 정리 (세션 폴더로 이동, 시리얼은 파일 이름에, LRF 미리보기는 `_unsynced/lrf/`로):
 
 ```bash
 python3 tools/osmo_sync_report.py /data/rec --organize          # 계획만 출력
@@ -275,8 +275,10 @@ python3 tools/osmo_sync_report.py /data/rec --undo              # 원래 위치�
 ```
 /data/rec/
   S01_20261215-154805/
-    S01_82JXM9K00B734T_20261215154738_0001.MP4 (+ .LRF)
+    S01_82JXM9K00B734T_20261215154738_0001.MP4
     S01_82JXM9P00B7CXJ_...
+    S01_sync.json, S01_gps.csv    ← 공유할 때는 세션 폴더만 전달하면 됨
+  _unsynced/lrf/S01_82JXM9K00B734T_20261215154738_0001.LRF  ← 저해상도 미리보기(공유 불필요)
   _unsynced/82JXM9K00B734T_DJI_...MP4      ← 시각 데이터가 없어 동기화할 수 없는 파일
   sync_report.json                ← file = 새 경로, original_file = 원래 경로, organize.moves = 이동 기록
 ```
