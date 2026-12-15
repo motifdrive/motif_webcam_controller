@@ -296,7 +296,7 @@ class Placed:
     frame0: float           # PC time (epoch s) of the first frame
     spread_ms: float
     events: int
-    method: str             # "seconds" | "paired:<file>"
+    method: str             # "seconds" (PC clock) | "paired:<file>" (shared marks) | "chained:<file>" (follows the previous part)
     clock_rate: float = 1.0  # PC seconds per video second (from the second marks)
 
     @property
@@ -351,6 +351,44 @@ def refine_against(p: Placed, ref: Placed) -> Placed:
         return p
     return Placed(p.video, ref.frame0 + statistics.median(diffs), _iqr_half_ms(diffs), len(diffs),
                   f"paired:{ref.video.path.name}", p.clock_rate)
+
+
+def _shared_marks(a: Video, b: Video) -> int:
+    return len(a.seconds.keys() & b.seconds.keys()) + len(a.positions.keys() & b.positions.keys())
+
+
+def place_session(group: list[Placed]) -> list[Placed]:
+    """Place the files of one session against each other.
+
+    Only one file keeps its place from the PC clock: the first file of the camera that
+    started last. Every other file is placed from the marks it shares with a file that
+    is already placed (same push = same PC moment), the pair with the most shared marks
+    first. A PC clock step during a long recording (WSL2) moves the absolute fit of a
+    later split part by up to a second; placed this way, it cannot move one file against
+    another. Split parts go through the other cameras (their split points differ), e.g.
+    part 2 of camera A from part 1 of camera B. A file that shares no marks with any
+    placed file continues the previous part of its camera; a camera may drop a few
+    frames at a split, so this is the fallback only."""
+    firsts: dict[str, Placed] = {}
+    for p in group:
+        s = p.video.serial or "?"
+        if s not in firsts or p.frame0 < firsts[s].frame0:
+            firsts[s] = p
+    anchor = max(firsts.values(), key=lambda p: p.frame0)
+    done, todo = [anchor], [p for p in group if p is not anchor]
+    while todo:
+        n, i, q = max(((_shared_marks(p.video, q.video), i, q) for i, p in enumerate(todo) for q in done),
+                      key=lambda x: x[0])
+        if n < MIN_EVENTS:
+            break
+        done.append(refine_against(todo.pop(i), q))
+    for p in sorted(todo, key=lambda p: p.frame0):
+        prev = [q for q in done if q.video.serial == p.video.serial and q.frame0 < p.frame0]
+        if prev:
+            q = max(prev, key=lambda q: q.frame0)
+            p = Placed(p.video, q.end, q.spread_ms, 0, f"chained:{q.video.path.name}", p.clock_rate)
+        done.append(p)
+    return done
 
 
 # ================================================================== report
@@ -432,22 +470,14 @@ def build_report(src: Path, stored_offset_h: float,
     sessions = []
     data: list[SessionData] = []
     for n, group in enumerate(groups, 1):
+        clock_warning = _clock_warning(group)      # from the absolute fits of all files
+        group = place_session(group)
         by_cam: dict[str, list[Placed]] = {}
         for p in group:
             by_cam.setdefault(p.video.serial or "?", []).append(p)
         # Reference: the camera that started last (all others are trimmed to it).
         firsts = {s: min(ps, key=lambda p: p.frame0) for s, ps in by_cam.items()}
         ref_serial = max(firsts, key=lambda s: firsts[s].frame0)
-        ref_files = by_cam[ref_serial]
-        # Refine every other file against the reference file it shares most marks with.
-        for s, ps in by_cam.items():
-            if s == ref_serial:
-                continue
-            for i, p in enumerate(ps):
-                best = max(ref_files, key=lambda r: len(p.video.seconds.keys() & r.video.seconds.keys()))
-                ps[i] = refine_against(p, best)
-        firsts = {s: min(ps, key=lambda p: p.frame0) for s, ps in by_cam.items()}
-        ref_serial = max(firsts, key=lambda s: firsts[s].frame0)   # after refinement
         common_start = max(p.frame0 for p in firsts.values())
         common_end = min(max(p.end for p in ps) for ps in by_cam.values())
         ref0 = firsts[ref_serial].frame0
@@ -496,7 +526,7 @@ def build_report(src: Path, stored_offset_h: float,
             "common_start_pc_local": _iso(common_start, local_tz),
             "common_duration_s": round(duration, 3),
             "reference": ref_serial,
-            "pc_clock_warning": _clock_warning(group),
+            "pc_clock_warning": clock_warning,
             "cameras": cams,
         })
         sessions[-1]["folder"] = session_dir_name(sessions[-1])
@@ -515,6 +545,8 @@ def build_report(src: Path, stored_offset_h: float,
             "trim_start_frames": "frames to cut from the start of this file so every camera starts at common_start",
             "first_session_frame": "session frame of this file's first frame (file frame = session frame - this)",
             "spread_ms": "half the interquartile range of the per-mark differences (precision)",
+            "method": "seconds: placed from the PC clock (one file per session); paired:<file>: from the marks shared "
+                      "with that file; chained:<file>: no shared marks, follows that earlier part of the same camera",
             "frame0_pc": "late by the BLE delivery delay of the push (tens of ms); as accurate as the PC clock",
         },
         "serials": sorted(s for s in seen if s),
@@ -824,6 +856,32 @@ def find_ffmpeg(given: str | None) -> str:
     return exe
 
 
+def concat_list(files: list[tuple[Placed, int, dict]], src: Path, fps: float, start: float) -> str:
+    """ffmpeg concat list of one camera's split parts (sorted by first_session_frame), cut to
+    start at file time `start` of the first part.
+
+    The cut is an inpoint, not -ss: the concat demuxer seeks to the key frame after the
+    target (it skipped up to a GOP in tests); with an inpoint and -copyts the frames from
+    the key frame before get negative times and the MP4 edit list hides them. Every part
+    but the last gets the duration up to the next part's first frame, so the next part
+    starts at its own session time: a camera can drop a few frames at a split (one camera
+    lost 3), and simply joining the parts would shift everything after the split by that
+    much. Missing frames become a gap in the timestamps (players hold the last frame).
+    A part that overlaps the next one also gets an outpoint there."""
+    out = []
+    for i, (_, first, e) in enumerate(files):
+        out.append("file '" + str((src / e["file"]).resolve()).replace("'", r"'\''") + "'\n")
+        skip = start if i == 0 else 0.0
+        if skip > 0:
+            out.append(f"inpoint {skip:.6f}\n")
+        if i + 1 < len(files):
+            end = (files[i + 1][1] - first) / fps         # file time of the next part's first frame
+            out.append(f"duration {end - skip:.6f}\n")   # counted from the inpoint
+            if files[i + 1][1] - first < e["frames"]:
+                out.append(f"outpoint {end - 0.5 / fps:.6f}\n")  # half a frame early: exclusive
+    return "".join(out)
+
+
 def trim_session(src: Path, sd: SessionData, ffmpeg: str, progress=lambda m: None) -> dict[str, Path]:
     """One video per camera from session frame 0 to the end of the common range: the
     camera's files joined (split recordings) and cut without re-encoding. The cut lands
@@ -845,9 +903,8 @@ def trim_session(src: Path, sd: SessionData, ffmpeg: str, progress=lambda m: Non
         lst = None
         if len(files) > 1:
             lst = folder / f".{tag}_{_safe(serial)}_concat.txt"
-            lst.write_text("".join("file '" + str((src / e['file']).resolve()).replace("'", r"'\''") + "'\n"
-                                   for _, _, e in files), encoding="utf-8")
-            cmd += ["-f", "concat", "-safe", "0", "-ss", f"{start:.6f}", "-i", str(lst)]
+            lst.write_text(concat_list(files, src, sd.fps, start), encoding="utf-8")
+            cmd += ["-f", "concat", "-safe", "0", "-i", str(lst), "-copyts"]
         else:
             cmd += ["-ss", f"{start:.6f}", "-i", str(src / files[0][2]["file"])]
         cmd += ["-t", f"{dur:.6f}", "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(tmp)]
