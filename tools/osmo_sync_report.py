@@ -674,6 +674,15 @@ def undo(report_path: Path, src: Path, quiet: bool) -> int:
 
 # ================================================================== session files
 GPS_STEP_S = 1.0           # one GPS row per second of the session
+FILE_FIELDS = {
+    "file": "video file, relative to this JSON",
+    "first_session_frame": "session frame of the file's first frame. Negative: the camera started that many "
+                           "frames before session frame 0 (e.g. -18 = 18 frames = 0.3 s earlier). 0: the "
+                           "reference camera (started last). Positive: a later part of a split recording.",
+    "skip_frames": "first file of each camera only: frames to skip from its start so it is aligned with the "
+                   "other cameras (= -first_session_frame, 0 for the reference camera)",
+    "frames": "number of frames in the file",
+}
 GPS_COLUMNS = {
     "session_frame": "frame on the session timeline (0 = common start); file frame = session_frame - first_session_frame",
     "t_s": "seconds from session frame 0",
@@ -681,8 +690,10 @@ GPS_COLUMNS = {
     "lat": "latitude (deg), empty = no position (no RTK fix, or no data)",
     "lon": "longitude (deg)",
     "alt_m": "altitude (m)",
-    "age_s": "seconds since the latest GPS push reached the camera; > 1 s = pushes stopped "
-             "(standing still still refreshes every second); empty = unknown",
+    "age_s": "seconds since the GPS value in the video last changed: with a position it changes with "
+             "every push (5 Hz), without a fix or standing still only the time does, once per second "
+             "(0-1 s; up to ~1.1 s on a slow WSL2 clock). > 2 s = pushes stopped; empty = unknown "
+             "(the first row, before the first push of the session reached the camera)",
 }
 
 
@@ -751,11 +762,17 @@ def write_session_files(src: Path, sd: SessionData, trimmed: dict[str, Path] | N
 
     cams = []
     for serial in sorted(sd.cams):
-        originals = [{"file": _rel(src / e["file"], folder), "first_session_frame": first, "frames": p.video.frames}
-                     for p, first, e in sd.cams[serial]]
+        originals = []
+        for i, (p, first, e) in enumerate(sorted(sd.cams[serial], key=lambda x: x[1])):
+            f = {"file": _rel(src / e["file"], folder), "first_session_frame": first}
+            if i == 0:
+                f["skip_frames"] = max(0, -first)
+            f["frames"] = p.video.frames
+            originals.append(f)
         cam = {"serial": serial, "model": sd.cams[serial][0][0].video.model}
         if trimmed:
-            cam["files"] = [{"file": _rel(trimmed[serial], folder), "first_session_frame": 0, "frames": sd.frames}]
+            cam["files"] = [{"file": _rel(trimmed[serial], folder), "first_session_frame": 0, "skip_frames": 0,
+                             "frames": sd.frames}]
             cam["original_files"] = originals
         else:
             cam["files"] = originals
@@ -776,8 +793,10 @@ def write_session_files(src: Path, sd: SessionData, trimmed: dict[str, Path] | N
         "trimmed": bool(trimmed),
         "how_to_use": [
             "Session frame 0 is the same moment in every camera (the moment the last camera started).",
+            "To align the videos: skip the first skip_frames frames of each camera's first file; "
+            "after that, frame k of every camera shows the same moment.",
             "Frame in a video file = session frame - first_session_frame of that file "
-            "(first_session_frame < 0: the file starts before session frame 0, cut those frames to align).",
+            "(works for every file, also the later parts of a split recording).",
             "trimmed = true: files are the cut videos (they start at session frame 0 and are all "
             f"{sd.frames} frames long); the camera files they were cut from are in original_files.",
             f"GPS: {csv_path.name}, one row per second from session frame 0. The cameras store in every "
@@ -786,6 +805,7 @@ def write_session_files(src: Path, sd: SessionData, trimmed: dict[str, Path] | N
             "Paths are relative to this file.",
         ],
         "gps_csv": csv_path.name,
+        "file_fields": FILE_FIELDS,
         "gps_columns": GPS_COLUMNS,
         "cameras": cams,
     }
