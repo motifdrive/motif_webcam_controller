@@ -85,7 +85,8 @@ else
   fi
 fi
 
-echo "[4/4] 어댑터 전원 켜기"
+echo "[4/4] 어댑터 전원 켜기 + 깨우기 광고 설정"
 bluetoothctl power on
+"$(dirname "${BASH_SOURCE[0]}")/bt_enable_experimental.sh"
 bluetoothctl show | grep -E "Controller|Name|Powered"
 echo "완료. 확인: .venv/bin/python -m osmo_ctl doctor"

@@ -22,8 +22,11 @@ OA5PRO_DEVICE_ID = 0xFF44
 
 
 class SimulatedTransport:
-    def __init__(self, address: str, latency: float = 0.02, approve_delay: float = 0.3) -> None:
+    def __init__(self, address: str, latency: float = 0.02, approve_delay: float = 0.3,
+                 mode_ack: bool = True) -> None:
         self.address = address
+        self.gps_pushes: list[bytes] = []   # last GPS push payloads received
+        self.mode_ack = mode_ack      # False: switch modes without answering (seen on real cameras)
         self.latency = latency
         self.approve_delay = approve_delay
         self._connected = False
@@ -34,6 +37,9 @@ class SimulatedTransport:
         self._push_task: asyncio.Task | None = None
         self._tasks: set[asyncio.Task] = set()
         self._rec_started: float | None = None
+        self._slept_at: float | None = None
+        self.max_sleep_s = 1800.0      # like the real camera: not wakeable after 30 min asleep
+        self.wake_delay = 0.3
         self.status = CameraStatus(
             camera_mode=0x01, camera_status=0x01, video_resolution=16, fps_idx=6, eis_mode=1,
             record_time=0, fov_type=0, photo_ratio=0, real_time_countdown=0, timelapse_interval=0,
@@ -53,7 +59,23 @@ class SimulatedTransport:
 
     async def connect(self, timeout: float) -> None:
         await asyncio.sleep(self.latency * 5)
+        if self.status.power_mode == POWER_SLEEP:
+            raise TransportError("device not found (camera asleep)")
         self._connected = True
+
+    async def wake(self, duration: float, stop: asyncio.Event) -> None:
+        """Wake-up advertising: the camera wakes and drops the BLE link."""
+        if self.status.power_mode == POWER_SLEEP and self._slept_at is not None \
+                and time.monotonic() - self._slept_at <= self.max_sleep_s:
+            await asyncio.sleep(self.wake_delay)
+            self.status.power_mode = 0
+            self._slept_at = None
+            if self._connected:
+                self.drop_link()
+        try:
+            await asyncio.wait_for(stop.wait(), duration)
+        except asyncio.TimeoutError:
+            pass
 
     async def disconnect(self) -> None:
         self._connected = False
@@ -65,6 +87,14 @@ class SimulatedTransport:
         await asyncio.sleep(self.latency)
         for f in self._asm.feed(data):
             self._handle(f)
+
+    def sleep_on_camera(self) -> None:
+        """Test hook: the camera is put to sleep with its own button / auto power-off.
+
+        It reports the sleep in one last status push, then stops pushing."""
+        self.status.power_mode = POWER_SLEEP
+        self._slept_at = time.monotonic()
+        self._send(Cmd.STATUS_PUSH, CmdType.CMD_NO_RESPONSE, self.status.encode())
 
     def drop_link(self) -> None:
         """Test hook: simulate the camera going out of range."""
@@ -98,6 +128,8 @@ class SimulatedTransport:
         self._send(f.key, CmdType.ACK_NO_RESPONSE, payload, seq=f.seq)
 
     def _handle(self, f) -> None:
+        if self.status.power_mode == POWER_SLEEP:
+            return  # asleep: the camera does not process commands
         if f.key == Cmd.CONNECTION:
             if f.is_response:
                 return  # controller's final ack: link established
@@ -125,13 +157,18 @@ class SimulatedTransport:
             if not self.status.is_recording:
                 self.status.camera_mode = f.payload[4]
                 self.status.camera_mode_next_flag = f.payload[4]
-                self._ack(f, b"\x00" + b"\x00" * 4)
+                if self.mode_ack:
+                    self._ack(f, b"\x00" + b"\x00" * 4)
             else:
                 self._ack(f, b"\x02" + b"\x00" * 4)
             self._push_status()
+        elif f.key == Cmd.GPS_PUSH:
+            self.gps_pushes.append(bytes(f.payload))   # no response, like the real camera
+            del self.gps_pushes[:-50]
         elif f.key == Cmd.POWER_MODE:
-            self.status.power_mode = f.payload[0]
             self._ack(f, b"\x00")
+            self.status.power_mode = f.payload[0]
+            self._slept_at = time.monotonic() if f.payload[0] == POWER_SLEEP else None
         elif f.key == Cmd.VERSION_QUERY:
             pid = b"OA5PRO".ljust(16, b"\x00")
             self._ack(f, b"\x00\x00" + pid + b"SDK-V1.0\x00OsmoAction5Pro\x0001.00.00.00")

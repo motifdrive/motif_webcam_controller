@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from . import __version__
 from .manager import CameraManager
 from .protocol.messages import CameraMode
 from .transport import scan
@@ -20,6 +21,10 @@ WEB_DIR = Path(__file__).parent / "web"
 class Selection(BaseModel):
     cameras: list[str] | None = None   # None = all cameras
     label: str | None = None
+
+
+class StopRequest(Selection):
+    sleep: bool | None = None          # None = config sleep_after_record
 
 
 class ModeRequest(BaseModel):
@@ -41,7 +46,7 @@ def create_app(manager: CameraManager, manage_lifecycle: bool = True) -> FastAPI
         if manage_lifecycle:
             await manager.shutdown()
 
-    app = FastAPI(title="Osmo Action Controller", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Osmo Action Controller", version=__version__, lifespan=lifespan)
 
     def cam_or_404(cam_id: str):
         try:
@@ -85,10 +90,10 @@ def create_app(manager: CameraManager, manage_lifecycle: bool = True) -> FastAPI
         return await manager.start_recording(req.cameras, req.label)
 
     @app.post("/api/record/stop")
-    async def record_stop(req: Selection | None = None):
-        req = req or Selection()
+    async def record_stop(req: StopRequest | None = None):
+        req = req or StopRequest()
         check_ids(req.cameras)
-        return await manager.stop_recording(req.cameras)
+        return await manager.stop_recording(req.cameras, sleep=req.sleep)
 
     @app.get("/api/session")
     async def session():
@@ -109,6 +114,22 @@ def create_app(manager: CameraManager, manage_lifecycle: bool = True) -> FastAPI
     @app.post("/api/cameras/{cam_id}/sleep")
     async def sleep(cam_id: str):
         return (await cam_or_404(cam_id).sleep()).as_dict()
+
+    @app.post("/api/cameras/{cam_id}/wake")
+    async def wake(cam_id: str):
+        return (await cam_or_404(cam_id).wake()).as_dict()
+
+    @app.post("/api/sleep")
+    async def sleep_all(req: Selection | None = None):
+        req = req or Selection()
+        check_ids(req.cameras)
+        return await manager.sleep(req.cameras)
+
+    @app.post("/api/wake")
+    async def wake_all(req: Selection | None = None):
+        req = req or Selection()
+        check_ids(req.cameras)
+        return await manager.wake(req.cameras)
 
     @app.get("/api/scan")
     async def do_scan(timeout: float = 5.0):

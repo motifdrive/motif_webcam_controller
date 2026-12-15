@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .camera import CameraError, CommandResult, OsmoCamera
 from .config import CameraConfig, Config
+from .gps import GpsService
 from .simulator import SimulatedTransport
 from .transport import BleakTransport
 
@@ -44,7 +45,10 @@ class CameraManager:
         self.cameras: dict[str, OsmoCamera] = {}
         self.connect_lock = asyncio.Lock()
         self.session: dict | None = None        # current / last recording session
+        self._rewake_task: asyncio.Task | None = None
+        self._record_lock = asyncio.Lock()       # one start/stop sequence at a time
         self.config.log_dir.mkdir(parents=True, exist_ok=True)
+        self.gps = GpsService(config.gps, self, config.log_dir) if config.gps.enabled else None
         for cc in config.cameras:
             self.add_camera(cc)
 
@@ -60,7 +64,8 @@ class CameraManager:
                          on_event=self._on_camera_event,
                          approve_timeout=self.config.approve_timeout,
                          connect_timeout=self.config.connect_timeout,
-                         command_timeout=self.config.command_timeout)
+                         command_timeout=self.config.command_timeout,
+                         wake_timeout=self.config.wake_timeout)
         self.cameras[cc.id] = cam
         return cam
 
@@ -85,6 +90,36 @@ class CameraManager:
             for cam in self.cameras.values():
                 cam.want_connected = True
                 cam.start_reconnect_loop(self.connect_lock)
+        if self.config.rewake_minutes > 0 and self._rewake_task is None:
+            self._rewake_task = asyncio.get_running_loop().create_task(self._rewake_loop())
+        if self.gps:
+            self.gps.start()
+
+    @property
+    def record_busy(self) -> bool:
+        """A record start/stop sequence (incl. wake-up) is running."""
+        return self._record_lock.locked()
+
+    async def _rewake_loop(self, period: float = 30.0) -> None:
+        """Cameras can only be woken over BLE within 30 min of falling asleep, so
+        wake each sleeping camera briefly and put it back to sleep before that."""
+        while True:
+            await asyncio.sleep(period)
+            try:
+                await self.rewake_due()
+            except Exception:
+                log.exception("rewake check failed")
+
+    async def rewake_due(self) -> list[str]:
+        limit = self.config.rewake_minutes * 60
+        now = time.monotonic()
+        due = [c for c in self.cameras.values()
+               if c.asleep and c.sleep_since is not None and now - c.sleep_since >= limit
+               and (c.next_rewake_at is None or now >= c.next_rewake_at)]
+        if due:
+            log.info("keep-alive wake: %s", [c.id for c in due])
+            await asyncio.gather(*(c.rewake() for c in due))
+        return [c.id for c in due]
 
     async def connect(self, ids: list[str] | None = None, force_verify: bool = False) -> dict[str, str | None]:
         cams = self._select(ids)
@@ -105,19 +140,52 @@ class CameraManager:
         await asyncio.gather(*(c.disconnect() for c in self._select(ids)))
 
     async def shutdown(self) -> None:
+        if self._rewake_task:
+            self._rewake_task.cancel()
+            self._rewake_task = None
+        if self.gps:
+            await self.gps.stop()
         await self.disconnect()
+
+    # -------------------------------------------------------------- power
+    async def sleep(self, ids: list[str] | None = None) -> dict:
+        cams = self._select(ids)
+        res = await asyncio.gather(*(c.sleep() for c in cams))
+        return {c.id: r.as_dict() for c, r in zip(cams, res)}
+
+    async def wake(self, ids: list[str] | None = None) -> dict:
+        cams = self._select(ids)
+        res = await asyncio.gather(*(c.wake() for c in cams))
+        return {c.id: r.as_dict() for c, r in zip(cams, res)}
 
     # ---------------------------------------------------------- recording
     async def start_recording(self, ids: list[str] | None = None, label: str | None = None) -> dict:
         cams = self._select(ids)
-        # A repeated start while the session is still running must not replace the
-        # session that holds the real start times.
-        if (self.session and self.session.get("stop") is None
-                and all(c.is_recording for c in cams)
-                and {c.id for c in cams} <= set(self.session.get("cameras", []))):
-            return self.session
-        t_req = time.time()
-        results = await asyncio.gather(*(self._start_one(c) for c in cams))
+        async with self._record_lock:
+            # A repeated start while the session is still running must not replace the
+            # session that holds the real start times.
+            if (self.session and self.session.get("stop") is None
+                    and all(c.is_recording for c in cams)
+                    and {c.id for c in cams} <= set(self.session.get("cameras", []))):
+                return self.session
+            t_req = time.time()
+            # Wake sleeping cameras first, then start all together to keep them in sync.
+            asleep = [c for c in cams if c.asleep]
+            woke: dict = {}
+            if asleep:
+                wake_res = await asyncio.gather(*(c.wake() for c in asleep))
+                woke = {c.id: r.as_dict() for c, r in zip(asleep, wake_res)}
+            failed_wake = {cid for cid, r in woke.items() if not r["ok"]}
+            results = await asyncio.gather(*(
+                self._start_one(c) if c.id not in failed_wake else self._failed(woke[c.id]["error"])
+                for c in cams))
+            return self._finish_start(cams, results, t_req, woke, label)
+
+    @staticmethod
+    async def _failed(error: str) -> CommandResult:
+        return CommandResult(False, error=error)
+
+    def _finish_start(self, cams, results, t_req, woke, label) -> dict:
         res = {c.id: r.as_dict() for c, r in zip(cams, results)}
         sent = [r["sent_at"] for r in res.values() if r.get("sent_at")]
         self.session = {
@@ -127,20 +195,45 @@ class CameraManager:
             "cameras": [c.id for c in cams],
             "start": res,
             "send_skew_ms": round((max(sent) - min(sent)) * 1000, 1) if len(sent) > 1 else 0.0,
+            "wake": woke or None,
             "stop": None,
         }
         self._log_session("start")
         self.events.publish({"type": "session", "action": "start", "ts": t_req, "session": self.session})
         return self.session
 
-    async def stop_recording(self, ids: list[str] | None = None) -> dict:
+    async def stop_recording(self, ids: list[str] | None = None, sleep: bool | None = None) -> dict:
+        """Stop recording; then put the cameras to sleep if `sleep` (None = config.sleep_after_record)."""
         cams = self._select(ids)
-        t_req = time.time()
-        # Collect the camera-side start times before they are cleared by the stop.
-        started = {c.id: c.record_started_at for c in cams}
-        results = await asyncio.gather(*(self._stop_one(c) for c in cams))
-        res = {c.id: r.as_dict() for c, r in zip(cams, results)}
-        stop = {"requested_at": t_req, "result": res, "camera_record_started_at": started}
+        if sleep is None:
+            sleep = self.config.sleep_after_record
+        async with self._record_lock:
+            t_req = time.time()
+            # Collect the camera-side start times before they are cleared by the stop.
+            started = {c.id: c.record_started_at for c in cams}
+            results = await asyncio.gather(*(self._stop_one(c) for c in cams))
+            res = {c.id: r.as_dict() for c, r in zip(cams, results)}
+            slept = None
+            if sleep:
+                ok = [c for c in cams if res[c.id]["ok"] and c.is_ready]
+                slept_res = await asyncio.gather(*(self._sleep_after_stop(c) for c in ok))
+                slept = {c.id: r.as_dict() for c, r in zip(ok, slept_res)}
+            return self._finish_stop(cams, t_req, res, started, slept)
+
+    @staticmethod
+    async def _sleep_after_stop(cam: OsmoCamera, timeout: float = 8.0, settle: float = 1.0) -> CommandResult:
+        # Wait until the camera reports it stopped (file closed), then sleep.
+        t0 = time.monotonic()
+        while cam.is_recording and time.monotonic() - t0 < timeout:
+            await asyncio.sleep(0.1)
+        if cam.is_recording:
+            return CommandResult(False, error="still recording; not put to sleep")
+        await asyncio.sleep(settle)
+        return await cam.sleep()
+
+    def _finish_stop(self, cams, t_req, res, started, slept) -> dict:
+        stop = {"requested_at": t_req, "result": res, "camera_record_started_at": started,
+                "sleep": slept}
         if self.session is None:
             self.session = {"session_id": None, "cameras": [c.id for c in cams], "start": None}
         self.session["stop"] = stop
@@ -176,4 +269,5 @@ class CameraManager:
                 "recording": sum(bool(c["status"] and c["status"]["recording"]) for c in cams),
             },
             "session": self.session,
+            "gps": self.gps.snapshot() if self.gps else None,
         }

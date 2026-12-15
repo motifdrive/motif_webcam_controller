@@ -42,7 +42,8 @@ rm -rf "$OUT"
 cp -a "$ROOT/build/dist/osmo-ctl" "$OUT"
 cp "$ROOT/config.example.toml" "$ROOT/README_LINUX.md" "$ROOT/packaging/osmo-ctl.svg" "$OUT/"
 cp "$ROOT/packaging/install.sh" "$OUT/install.sh"
-chmod +x "$OUT/install.sh" "$OUT/osmo-ctl"
+cp "$ROOT/scripts/bt_enable_experimental.sh" "$OUT/bt_enable_experimental.sh"
+chmod +x "$OUT/install.sh" "$OUT/bt_enable_experimental.sh" "$OUT/osmo-ctl"
 
 echo "== 실행 확인 =="
 "$OUT/osmo-ctl" --help > /dev/null

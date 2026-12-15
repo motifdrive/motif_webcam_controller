@@ -1,6 +1,6 @@
 [project]
 name = "osmo-ctl"
-version = "0.1.0"
+version = "0.3.0"
 description = "Multi-camera controller for DJI Osmo Action (DJI R SDK over BLE)"
 requires-python = ">=3.10"
 dependencies = [
@@ -9,6 +9,7 @@ dependencies = [
     "uvicorn[standard]>=0.29",
     "PySide6-Essentials>=6.6",
     "qasync>=0.27",
+    "pyserial>=3.5",          # RTK NMEA input ([gps] source = "serial")
     "tomli>=2.0; python_version < '3.11'",
 ]
 
@@ -26,7 +27,7 @@ build-backend = "setuptools.build_meta"
 include = ["osmo_ctl*"]
 
 [tool.setuptools.package-data]
-osmo_ctl = ["web/*.html"]
+osmo_ctl = ["web/*.html", "web/*.svg"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -69,7 +69,7 @@ class OsmoCamera:
     def __init__(self, cam_id: str, name: str, address: str, number: int, transport: Transport,
                  identity: ControllerIdentity, on_event: EventCallback | None = None,
                  approve_timeout: float = 60.0, connect_timeout: float = 20.0,
-                 command_timeout: float = 2.0) -> None:
+                 command_timeout: float = 2.0, wake_timeout: float = 30.0) -> None:
         self.id = cam_id
         self.name = name
         self.address = address
@@ -80,6 +80,7 @@ class OsmoCamera:
         self.approve_timeout = approve_timeout
         self.connect_timeout = connect_timeout
         self.command_timeout = command_timeout
+        self.wake_timeout = wake_timeout          # max time from wake request to "ready"
 
         self.state = LinkState.DISCONNECTED
         self.error: str | None = None
@@ -90,6 +91,10 @@ class OsmoCamera:
         self.last_status_at: float | None = None   # monotonic
         self.record_started_at: float | None = None  # wall clock, from first "recording" status
         self.connected_since: float | None = None
+        # Sleep is tracked apart from the link state: the link may drop while asleep.
+        self.asleep = False
+        self.sleep_since: float | None = None      # monotonic
+        self.next_rewake_at: float | None = None   # monotonic; set after a failed wake
 
         self.want_connected = False
         self._seq = random.randint(0, 0x7FFF)
@@ -98,7 +103,8 @@ class OsmoCamera:
         self._cmd_waiters: dict[tuple[int, int], list[asyncio.Future]] = {}
         self._lock = asyncio.Lock()            # serialise connect/disconnect
         self._reconnect_task: asyncio.Task | None = None
-        self._link_lost = asyncio.Event()
+        self._link_lost = asyncio.Event()           # also used to kick the reconnect loop
+        self._power_lock = asyncio.Lock()           # serialise sleep / wake sequences
         self.transport.set_handlers(self._on_notify, self._on_link_lost)
 
     # ------------------------------------------------------------------ info
@@ -113,6 +119,8 @@ class OsmoCamera:
             "mode_param": self.mode_info.mode_param if self.mode_info else None,
             "status_age_s": age,
             "record_started_at": self.record_started_at,
+            "asleep": self.asleep,
+            "sleep_s": int(time.monotonic() - self.sleep_since) if self.asleep and self.sleep_since else None,
         }
 
     @property
@@ -157,6 +165,7 @@ class OsmoCamera:
                 self._set_state(LinkState.PAIRING)
                 await self._handshake(verify_mode=1 if force_verify else 0)
                 self.connected_since = time.time()
+                self._mark_awake()
                 self._set_state(LinkState.CONNECTED)
                 await self._send(Cmd.STATUS_SUBSCRIBE, CmdType.CMD_NO_RESPONSE, status_subscribe())
                 try:
@@ -244,17 +253,27 @@ class OsmoCamera:
                         delay = 1.0
                     except CameraError as e:
                         log.info("[%s] reconnect failed: %s (retry in %.0fs)", self.id, e, delay)
-                        await asyncio.sleep(delay)
-                        delay = min(delay * 2, 30.0)
+                        if await self._wait_kick(delay):
+                            delay = 1.0          # kicked (e.g. wake-up sent): retry now
+                        else:
+                            # A sleeping camera is woken explicitly; retry it slowly.
+                            delay = min(delay * 2, 60.0 if self.asleep else 30.0)
                         continue
-                # Wake up immediately on link loss, otherwise re-check periodically.
-                self._link_lost.clear()
-                try:
-                    await asyncio.wait_for(self._link_lost.wait(), interval)
-                except asyncio.TimeoutError:
-                    pass
+                # Wake up immediately on link loss / kick, otherwise re-check periodically.
+                await self._wait_kick(interval)
 
         self._reconnect_task = asyncio.get_running_loop().create_task(loop())
+
+    async def _wait_kick(self, timeout: float) -> bool:
+        self._link_lost.clear()
+        try:
+            await asyncio.wait_for(self._link_lost.wait(), timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    def _kick_reconnect(self) -> None:
+        self._link_lost.set()
 
     # -------------------------------------------------------------- frames
     def _next_seq(self) -> int:
@@ -310,9 +329,26 @@ class OsmoCamera:
             if not fut.done():
                 fut.set_result(f)
             return
+        if f.is_response:
+            # e.g. an answer that arrived after its request timed out
+            log.info("[%s] late/unmatched response %s", self.id, f)
+            return
         log.debug("[%s] unhandled frame %s", self.id, f)
 
     def _update_status(self, st: CameraStatus) -> None:
+        # The camera may still push a few frames while going to sleep: ignore them.
+        if self.asleep and self.sleep_since and time.monotonic() - self.sleep_since < 3.0:
+            return
+        if self.asleep and st.power_mode == POWER_NORMAL:
+            self._mark_awake()
+        elif not self.asleep and st.power_mode == POWER_SLEEP:
+            # Put to sleep on the camera itself (button / auto power-off): track it
+            # like our own sleep so the keep-alive rewake also covers it.
+            log.info("[%s] camera went to sleep by itself", self.id)
+            self.asleep = True
+            self.sleep_since = time.monotonic()
+            self.next_rewake_at = None
+            self._emit("power", asleep=True)
         prev = self.status
         self.status = st
         self.last_status_at = time.monotonic()
@@ -338,7 +374,8 @@ class OsmoCamera:
             raise CameraError(f"camera {self.id} not connected (state={self.state.value})")
 
     async def _command(self, cmd: tuple[int, int], payload: bytes,
-                       cmd_type: int = CmdType.CMD_RESPONSE_OR_NOT) -> CommandResult:
+                       cmd_type: int = CmdType.CMD_RESPONSE_OR_NOT,
+                       timeout: float | None = None) -> CommandResult:
         try:
             self._require_ready()
         except CameraError as e:
@@ -346,7 +383,7 @@ class OsmoCamera:
         sent_at = time.time()
         t0 = time.monotonic()
         try:
-            payload = await self._request(cmd, cmd_type, payload)
+            payload = await self._request(cmd, cmd_type, payload, timeout)
         except asyncio.TimeoutError:
             return CommandResult(False, sent_at=sent_at, error="no response from camera")
         except (TransportError, CameraError) as e:
@@ -364,11 +401,122 @@ class OsmoCamera:
     async def press_record_key(self) -> CommandResult:
         return await self._command(Cmd.KEY_REPORT, key_report(KEY_RECORD))
 
+    MODE_SWITCH_TIMEOUT = 8.0
+
+    async def push_gps(self, payload: bytes) -> bool:
+        """Send a GPS data push (0x00 0x17). Fire-and-forget like DJI's demo: no response."""
+        if not self.is_ready:
+            return False
+        try:
+            await self._send(Cmd.GPS_PUSH, CmdType.CMD_NO_RESPONSE, payload)
+            return True
+        except (TransportError, CameraError) as e:
+            log.debug("[%s] GPS push failed: %s", self.id, e)
+            return False
+
     async def set_mode(self, mode: int) -> CommandResult:
-        return await self._command(Cmd.MODE_SWITCH, mode_switch(mode))
+        """Switch the shooting mode.
+
+        A real camera may answer late (after the switch, which takes seconds) or
+        not at all, so a status push showing the new mode also counts as success.
+        """
+        t0 = time.monotonic()
+        sent_at = time.time()
+        cmd = asyncio.ensure_future(
+            self._command(Cmd.MODE_SWITCH, mode_switch(mode), timeout=self.MODE_SWITCH_TIMEOUT))
+        try:
+            while not cmd.done():
+                st = self.status
+                if (st is not None and st.camera_mode == mode and self.last_status_at is not None
+                        and self.last_status_at > t0):
+                    log.info("[%s] mode 0x%02X confirmed by status push", self.id, mode)
+                    return CommandResult(True, None, round((time.monotonic() - t0) * 1000, 1), sent_at)
+                await asyncio.wait({cmd}, timeout=0.1)
+            res = cmd.result()
+        finally:
+            if not cmd.done():
+                cmd.cancel()
+        if not res.ok and res.ret_code is None and self.status is not None and self.status.camera_mode == mode:
+            return CommandResult(True, None, res.latency_ms, res.sent_at)   # switched, but no ack
+        return res
+
+    # ---------------------------------------------------------- sleep / wake
+    def _mark_awake(self) -> None:
+        if self.asleep:
+            self.asleep = False
+            self.sleep_since = None
+            self.next_rewake_at = None
+            self._emit("power", asleep=False)
 
     async def sleep(self) -> CommandResult:
+        async with self._power_lock:
+            return await self._sleep_locked()
+
+    async def _sleep_locked(self) -> CommandResult:
+        if self.asleep:
+            return CommandResult(True, error="already asleep")
+        if self.is_recording:
+            return CommandResult(False, error="recording; stop first")
         res = await self._command(Cmd.POWER_MODE, power_mode(POWER_SLEEP))
         if res.ok:
+            self.asleep = True
+            self.sleep_since = time.monotonic()
+            self.next_rewake_at = None
             self._set_state(LinkState.SLEEPING)
+            self._emit("power", asleep=True)
         return res
+
+    async def wake(self) -> CommandResult:
+        """Wake a sleeping camera via BLE advertising and wait until it is usable again.
+
+        The camera drops the BLE link when it wakes; the reconnect loop brings it back.
+        Works only if the camera has been asleep for < 30 min (camera limitation).
+        """
+        async with self._power_lock:
+            return await self._wake_locked()
+
+    async def _wake_locked(self) -> CommandResult:
+        if not self.asleep:
+            return CommandResult(self.is_ready, error=None if self.is_ready else
+                                 f"camera {self.id} not connected (state={self.state.value})")
+        sent_at, t0 = time.time(), time.monotonic()
+        log.info("[%s] waking up", self.id)
+        self._emit("power", waking=True)
+        stop = asyncio.Event()
+        # Keep advertising until the camera is back (or timeout): a sleeping camera
+        # listens only now and then, so a short burst can be missed.
+        adv = asyncio.ensure_future(self.transport.wake(self.wake_timeout, stop))
+        try:
+            while time.monotonic() - t0 < self.wake_timeout:
+                if self.is_ready and not self.asleep:
+                    break
+                if adv.done() and adv.exception() is not None:
+                    return CommandResult(False, sent_at=sent_at,
+                                         error=f"wake-up advertising failed: {adv.exception()}")
+                if self.state == LinkState.DISCONNECTED:
+                    self._kick_reconnect()   # retry the connection now, not after backoff
+                await asyncio.sleep(0.2)
+            else:
+                return CommandResult(False, sent_at=sent_at, error=(
+                    "camera did not wake up (asleep over 30 min or out of range?) "
+                    "- press the camera button"))
+        finally:
+            stop.set()
+            try:
+                await adv
+            except Exception:
+                pass
+        return CommandResult(True, latency_ms=round((time.monotonic() - t0) * 1000, 1), sent_at=sent_at)
+
+    async def rewake(self, settle: float = 2.0, retry_after: float = 300.0) -> CommandResult:
+        """Wake and put back to sleep, so the camera stays wakeable over BLE."""
+        async with self._power_lock:
+            if not self.asleep:
+                return CommandResult(True, error="not asleep")
+            res = await self._wake_locked()
+            if not res.ok:
+                self.next_rewake_at = time.monotonic() + retry_after
+                self._emit("warning", message=f"keep-alive wake failed: {res.error}")
+                return res
+            await asyncio.sleep(settle)
+            return await self._sleep_locked()

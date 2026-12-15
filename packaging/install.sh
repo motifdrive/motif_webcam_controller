@@ -54,7 +54,11 @@ if [[ "${1:-}" == "--autostart" ]]; then
   echo "[OK] 로그인 시 자동 실행 등록: $AUTOSTART"
 fi
 
-# 5) 실행 환경 점검
+# 5) 슬립 카메라 깨우기 광고 설정 (BlueZ Experimental, sudo 필요)
+echo
+"$DIR/bt_enable_experimental.sh" || echo "[NG] BlueZ Experimental 설정 실패 -> $DIR/bt_enable_experimental.sh 를 다시 실행"
+
+# 6) 실행 환경 점검
 echo
 echo "== 실행 환경 점검 =="
 if systemctl is-active --quiet bluetooth; then

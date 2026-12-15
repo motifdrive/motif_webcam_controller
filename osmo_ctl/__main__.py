@@ -1,4 +1,4 @@
-"""CLI: osmo-ctl [app|serve|scan|doctor]  (no command = app)"""
+"""CLI: osmo-ctl [app|serve|scan|doctor|status|start|stop|sleep|wake|mode]  (no command = app)"""
 
 from __future__ import annotations
 
@@ -55,12 +55,36 @@ def _no_config_message() -> str:
             f"{where}\n\n카메라 주소는 'osmo-ctl scan'으로 확인할 수 있습니다.")
 
 
+def _apply_gps_args(cfg, args) -> None:
+    from .gps import GpsConfig
+
+    g = cfg.gps
+    if getattr(args, "gps_file", None):
+        g.enabled, g.source, g.path = True, "file", Path(args.gps_file).expanduser()
+    elif getattr(args, "gps_serial", None):
+        g.enabled, g.source, g.port = True, "serial", args.gps_serial
+    if getattr(args, "gps_baud", None):
+        g.baud = args.gps_baud
+    if getattr(args, "gps_rate", None):
+        g.rate_hz = args.gps_rate
+    if getattr(args, "gps_probe", None):
+        from .gps import PROBE_VARIANTS
+        g.probe = [v.strip() for v in args.gps_probe.split(",") if v.strip()]
+        bad = [v for v in g.probe if v not in PROBE_VARIANTS]
+        if bad:
+            raise SystemExit(f"--gps-probe: unknown variant {bad} (use {', '.join(PROBE_VARIANTS)})")
+        g.enabled = True
+    if getattr(args, "no_gps", False):
+        g.enabled = False
+
+
 def _load(args):
     from .config import Config, load_config, simulated_cameras
 
     if args.simulate:
         cfg = load_config(find_config(args.config)) if args.config else Config()
         cfg.cameras = simulated_cameras(args.simulate)
+        _apply_gps_args(cfg, args)
         return cfg, None
     path = find_config(args.config)
     if path is None:
@@ -69,6 +93,7 @@ def _load(args):
     if not cfg.cameras:
         return None, f"{path} 에 [[camera]] 항목이 없습니다. 'osmo-ctl scan' 결과를 추가하세요."
     logging.getLogger(__name__).info("config: %s", path)
+    _apply_gps_args(cfg, args)
     return cfg, None
 
 
@@ -105,10 +130,129 @@ def cmd_serve(args) -> None:
     asyncio.run(main())
 
 
-def cmd_scan(args) -> None:
-    from .transport import scan
+def cmd_align(args) -> None:
+    from .align import (align_video, format_group, format_single, load_pushes, load_store,
+                        overlapping, save_store)
+    from .djmd import read_video_gps
 
-    devices = asyncio.run(scan(args.timeout, args.adapter))
+    log_dir = Path(args.logs)
+    csvs = [Path(p) for p in args.csv] if args.csv else sorted(log_dir.glob("gps_push_*.csv"))
+    if not csvs:
+        print(f"참고: 전송 로그(gps_push_*.csv)가 {log_dir}에 없어 PC 기준 시각은 계산하지 않습니다 "
+              "(카메라 간 정렬은 가능).")
+    index = load_pushes(csvs) if csvs else None
+    files: list[Path] = []
+    for p in map(Path, args.files):
+        try:
+            files += sorted(q for q in p.iterdir() if q.suffix.upper() == ".MP4") if p.is_dir() else [p]
+        except OSError as e:
+            print(f"- {p}: 읽을 수 없습니다 ({e.strerror}). SD 카드가 빠졌다면 다시 마운트하세요.")
+    store_path = log_dir / "align.jsonl"
+    store = load_store(store_path)
+    done = []
+    for f in files:
+        try:
+            a = align_video(read_video_gps(f), index)
+        except (OSError, ValueError) as e:
+            if not args.quiet:
+                print(f"- {e}")
+            continue
+        store = [s for s in store if (s.serial, Path(s.file).name) != (a.serial, f.name)] + [a]
+        done.append(a)
+        print(format_single(a))
+    save_store(store_path, store)
+    if not done:
+        raise SystemExit("정렬할 수 있는 영상이 없습니다.")
+    print(f"\n결과 누적: {store_path}")
+    shown = set()
+    for a in done:
+        group = overlapping(a, store)
+        key = tuple(sorted((g.serial, g.file) for g in group))
+        if key in shown:
+            continue
+        shown.add(key)
+        print()
+        print(format_group(group))
+
+
+def cmd_gps_check(args) -> None:
+    """Read the RTK port for a few seconds and report what arrives (no camera needed)."""
+    import time as _time
+
+    from .config import load_config
+    from .gps import QUALITY_NAMES, NmeaParser
+
+    port, baud = args.port, args.baud
+    if port is None or baud is None:
+        path = find_config(args.config)
+        g = load_config(path).gps if path else None
+        port = port or (g.port if g else None)
+        baud = baud or (g.baud if g else 115200)
+    if not port:
+        raise SystemExit("포트를 지정하세요: osmo-ctl gps-check /dev/ttyUSB0_mirror (또는 config [gps] port)")
+    try:
+        import serial
+    except ImportError:
+        raise SystemExit("pyserial이 필요합니다: pip install pyserial") from None
+    print(f"{port} @ {baud} 에서 {args.seconds:.0f}초 동안 읽습니다...")
+    try:
+        ser = serial.Serial(port, baud, timeout=0.5)
+    except serial.SerialException as e:
+        raise SystemExit(f"포트를 열 수 없습니다: {e}\n(권한: 'groups'에 dialout 확인, 경로: ls -l /dev/serial/by-id/)")
+    parser, kinds, fixes, bad = NmeaParser(), {}, [], 0
+    first_lines: list[str] = []
+    end = _time.monotonic() + args.seconds
+    with ser:
+        while _time.monotonic() < end:
+            raw = ser.readline()
+            if not raw:
+                continue
+            line = raw.decode("ascii", errors="replace").strip()
+            if len(first_lines) < args.show:
+                first_lines.append(line)
+            before = parser.sentences
+            fix = parser.feed(line)
+            if parser.sentences == before:
+                bad += 1
+                continue
+            kind = line[1:line.find(",")] if "," in line else line[1:6]
+            kinds[kind] = kinds.get(kind, 0) + 1
+            if fix:
+                fixes.append(fix)
+    for line in first_lines:
+        print(f"  {line}")
+    if not kinds:
+        raise SystemExit(f"NMEA 문장을 받지 못했습니다 (읽은 줄 중 체크섬 불일치 {bad}개). "
+                         "보드레이트(--baud)와 포트를 확인하세요.")
+    print("\n받은 문장 (초당):", ", ".join(f"{k} {n / args.seconds:.1f}" for k, n in sorted(kinds.items())))
+    if bad:
+        print(f"체크섬 불일치/깨진 줄: {bad}개 (많으면 보드레이트 확인)")
+    q = parser.last_quality
+    print(f"마지막 GGA: 품질 {q} ({QUALITY_NAMES.get(q, '?')}), 위성 {parser.last_sats}")
+    if fixes:
+        f = fixes[-1]
+        print(f"유효 위치 {len(fixes)}개 ({len(fixes) / args.seconds:.1f}Hz): {f.lat:.7f}, {f.lon:.7f}, "
+              f"고도 {f.alt:.2f} m → 카메라에 시각+위치를 보냅니다.")
+    else:
+        print("유효 위치 없음 → 카메라에는 시각만 보냅니다 (위치 칸은 비움).")
+
+
+def cmd_scan(args) -> None:
+    from .transport import connected_cameras, scan
+
+    async def run():
+        return await scan(args.timeout, args.adapter), await connected_cameras(args.adapter)
+
+    devices, held = asyncio.run(run())
+    seen = {d["address"] for d in devices}
+    held = [d for d in held if d["address"] not in seen]
+    if held:
+        print("# Connected in BlueZ, so not advertising: held by a running osmo-ctl app, "
+              "or a stale connection (osmo-ctl app releases those automatically when it "
+              "connects; or: bluetoothctl disconnect <address>)")
+        for d in held:
+            print(f'#   {d["name"]}  {d["address"]}')
+        print()
     if not devices:
         print("No DJI cameras found. Is wireless connection enabled on the camera?")
         return
@@ -154,6 +298,11 @@ def cmd_doctor(_args) -> None:
         info = _run(["bluetoothctl", "show"])
         check("adapter powered", "Powered: yes" in info,
               "./scripts/wsl_bt_setup.sh" if wsl and "Controller" not in info else "bluetoothctl power on")
+    conf = Path("/etc/bluetooth/main.conf")
+    import re
+    experimental = conf.exists() and re.search(r"^\s*Experimental\s*=\s*true", conf.read_text(), re.M)
+    check("BlueZ Experimental = true (fast wake-up advertising)", bool(experimental),
+          "scripts/bt_enable_experimental.sh  (without it sleeping cameras may not wake up)")
     cfg = find_config(None)
     print(f"[{'OK' if cfg else '--'}] config: {cfg or 'not found (' + ', '.join(map(str, config_candidates())) + ')'}")
     print("\nReady for BLE." if ok else "\nNot ready for BLE. You can still try: osmo-ctl app --simulate 3")
@@ -170,17 +319,27 @@ def main() -> None:
         s.add_argument("-c", "--config", default=None,
                        help=f"config file (default: search {CONFIG_NAME} in cwd, app folder, ~/.config/osmo-ctl)")
         s.add_argument("--simulate", type=int, default=0, metavar="N", help="use N simulated cameras")
+        g = s.add_argument_group("GPS push (overrides [gps] in the config)")
+        g.add_argument("--gps-serial", metavar="PORT", help="RTK NMEA serial port, e.g. /dev/ttyUSB0_mirror")
+        g.add_argument("--gps-baud", type=int, default=None, help="serial baud rate (default: [gps] baud)")
+        g.add_argument("--gps-file", metavar="NMEA_LOG", help="replay a recorded NMEA log instead (tests)")
+        g.add_argument("--gps-rate", type=float, default=None, metavar="HZ",
+                       help="pushes per second (default: [gps] rate_hz)")
+        g.add_argument("--no-gps", action="store_true", help="do not push GPS/time to the cameras")
+        g.add_argument("--gps-probe", metavar="V1,V2,...",
+                       help="TEST MODE: send a different push variant to each camera, in config "
+                            "order (none | sats | pos | full), e.g. sats,none,pos")
 
     s = sub.add_parser("app", help="desktop app with embedded API (default)")
     add_common(s)
-    s.add_argument("--api-host", default="0.0.0.0")
+    s.add_argument("--api-host", default="127.0.0.1")
     s.add_argument("--api-port", type=int, default=8000)
     s.add_argument("--no-api", action="store_true", help="do not serve the HTTP API")
     s.set_defaults(func=cmd_app)
 
     s = sub.add_parser("serve", help="headless API server + web dashboard")
     add_common(s)
-    s.add_argument("--host", default="0.0.0.0")
+    s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8000)
     s.set_defaults(func=cmd_serve)
 
@@ -189,8 +348,27 @@ def main() -> None:
     s.add_argument("--adapter", default=None)
     s.set_defaults(func=cmd_scan)
 
+    s = sub.add_parser("align", help="align recordings of several cameras using the pushed GPS data")
+    s.add_argument("files", nargs="+", help="MP4 files or folders (e.g. /mnt/e/DCIM/DJI_001)")
+    s.add_argument("--logs", default="logs", help="folder with gps_push_*.csv; results go to align.jsonl there")
+    s.add_argument("--csv", nargs="*", help="GPS push logs to use (default: all in --logs)")
+    s.add_argument("-q", "--quiet", action="store_true", help="do not list files that cannot be aligned")
+    s.set_defaults(func=cmd_align)
+
+    s = sub.add_parser("gps-check", help="read the RTK NMEA port for a few seconds and report it")
+    s.add_argument("port", nargs="?", help="serial port (default: [gps] port in the config)")
+    s.add_argument("--baud", type=int, default=None, help="baud rate (default: [gps] baud)")
+    s.add_argument("-c", "--config", default=None)
+    s.add_argument("-t", "--seconds", type=float, default=3.0)
+    s.add_argument("--show", type=int, default=8, help="print the first N raw lines")
+    s.set_defaults(func=cmd_gps_check)
+
     s = sub.add_parser("doctor", help="check Bluetooth environment")
     s.set_defaults(func=cmd_doctor)
+
+    # Control commands for the running app (status/start/stop/sleep/wake/mode).
+    from .client import add_parsers
+    add_parsers(sub)
 
     # No command given -> desktop app (so the executable can simply be double-clicked).
     argv = sys.argv[1:]

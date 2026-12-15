@@ -76,6 +76,7 @@ RET_CODES = {
     0x01: "command parse error",
     0x02: "command execution failed",
     0xD6: "no SD card (observed on OA5 Pro, record start without SD card)",
+    0xDF: "busy (observed on OA5 Pro, stop sent ~30 ms after recording started)",
     0xFF: "undefined error",
 }
 

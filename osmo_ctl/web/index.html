@@ -88,9 +88,10 @@ function card(c) {
   const temp = s ? (s.temp_code >= 2 ? `<span class="bad">${s.temperature}</span>` : s.temp_code === 1 ? `<span class="warn">${s.temperature}</span>` : s.temperature) : "-";
   const bat = s ? (s.battery <= 15 ? `<span class="bad">${s.battery}%</span>` : `${s.battery}%`) : "-";
   const ready = c.state === "connected";
+  const asleep = !!c.asleep;
   return `<div class="card ${rec ? "recording" : ""}">
     <div class="top"><span class="dot ${c.state}"></span><span class="name">${esc(c.name)}</span>
-      ${rec ? `<span class="rec">● REC ${fmtTime(s.record_time_s)}</span>` : ""}</div>
+      ${rec ? `<span class="rec">● REC ${fmtTime(s.record_time_s)}</span>` : asleep ? `<span class="rec" style="color:var(--accent)">☾ 슬립 ${fmtTime(c.sleep_s)}</span>` : ""}</div>
     <div class="meta">${esc(c.id)} · ${esc(c.address)} · #${c.number} · ${esc(c.model ?? "")}<br>
       ${esc(c.state)}${c.error ? ` — <span class="bad">${esc(c.error)}</span>` : ""}</div>
     <dl>
@@ -105,11 +106,11 @@ function card(c) {
       ${ready || c.state === "sleeping"
         ? `<button onclick='post("/api/disconnect",{cameras:["${c.id}"]})'>연결 해제</button>`
         : `<button onclick='post("/api/connect",{cameras:["${c.id}"]})'>연결</button>`}
-      <button ${ready ? "" : "disabled"} onclick='post("/api/record/${rec ? "stop" : "start"}",{cameras:["${c.id}"]})'>${rec ? "■ 종료" : "● 녹화"}</button>
+      <button ${ready || asleep ? "" : "disabled"} onclick='post("/api/record/${rec ? "stop" : "start"}",{cameras:["${c.id}"]})'>${rec ? "■ 종료" : "● 녹화"}</button>
       <select ${ready && !rec ? "" : "disabled"} onchange='post("/api/cameras/${c.id}/mode",{mode:this.value}); this.selectedIndex=0'>
         <option>모드 변경…</option>${MODES.map(m => `<option>${m}</option>`).join("")}
       </select>
-      <button ${ready && !rec ? "" : "disabled"} onclick='post("/api/cameras/${c.id}/sleep")'>슬립</button>
+      <button ${asleep || (ready && !rec) ? "" : "disabled"} onclick='post("/api/cameras/${c.id}/${asleep ? "wake" : "sleep"}")'>${asleep ? "깨우기" : "슬립"}</button>
     </div>
   </div>`;
 }
@@ -130,6 +131,7 @@ function events() {
     if (e.type === "state") log(`${e.camera}: ${e.state}${e.error ? " (" + e.error + ")" : ""}`);
     else if (e.type === "recording") log(`${e.camera}: 녹화 ${e.recording ? "시작됨" : "종료됨"}`);
     else if (e.type === "warning") log(`${e.camera}: 경고 ${e.message}`);
+    else if (e.type === "power") log(`${e.camera}: ${e.waking ? "깨우는 중" : e.asleep ? "슬립 진입" : "깨어남"}`);
   };
   ws.onclose = () => setTimeout(events, 2000);
 }

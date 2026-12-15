@@ -59,7 +59,12 @@ usbipd attach --wsl --busid 7-10
 
 `doctor`가 모두 `[OK]`면 준비 완료입니다.
 
-`wsl_bt_setup.sh`가 하는 일: 블루투스 모듈 로드 → bluetooth 서비스 시작 → (필요 시) 펌웨어 문제 우회 → 어댑터 전원 켜기.
+`wsl_bt_setup.sh`가 하는 일: 블루투스 모듈 로드 → bluetooth 서비스 시작 → (필요 시) 펌웨어 문제 우회 → 어댑터 전원 켜기
+→ 깨우기 광고 설정(`scripts/bt_enable_experimental.sh`: `/etc/bluetooth/main.conf`에 `Experimental = true`, 최초 1회 변경).
+
+> **깨우기 광고 설정에 대해**: 슬립 카메라를 깨우는 광고는 DJI 데모처럼 20~40 ms 간격이어야 안정적으로 전달됩니다.
+> BlueZ에서 광고 간격 지정은 실험 기능이라 `Experimental = true`가 없으면 Linux 기본 간격(약 1.28초)으로 나가고,
+> 카메라가 신호를 놓쳐 깨어나지 않을 수 있습니다(실측: 2대 중 1대만 깨어남).
 
 > **펌웨어 문제 우회에 대해**: WSL2 커널은 Ubuntu의 `/lib/firmware`를 보지 못합니다(커널이 WSL 시스템 영역에서
 > 펌웨어를 찾음). 그래서 Intel 내장 블루투스처럼 펌웨어가 필요한 칩은 `Failed to load Intel firmware file ... (-2)`로
@@ -94,6 +99,7 @@ usbipd unbind --busid 7-10       # 재부팅이 필요할 수 있음
 ```
 
 - 처음 연결하는 카메라는 **카메라 화면의 승인 팝업**을 60초 안에 눌러야 합니다(카메라당 1회).
+- 명령어로 녹화: `.venv/bin/python -m osmo_ctl start` / `.venv/bin/python -m osmo_ctl stop` / `... status`
 - API로 녹화: `curl -X POST localhost:8000/api/record/start` / `curl -X POST localhost:8000/api/record/stop`
   (Windows 브라우저에서도 `http://localhost:8000/docs` 로 접근 가능)
 - 녹화 로그: `logs/sessions.jsonl`
@@ -130,4 +136,5 @@ CAR-PC가 같은 Ubuntu 24.04이므로 WSL에서 빌드한 결과를 그대로 �
 | 스크립트 실행 후에도 컨트롤러 없음 | `sudo dmesg \| grep -i bluetooth \| tail -20` 확인. `firmware ... (-2)`면 `sudo apt install linux-firmware` 후 재실행 |
 | 창이 안 뜸 (`xcb` 오류) | WSLg 미동작. `echo $WAYLAND_DISPLAY`가 비어 있으면 `wsl --update` 후 WSL 재시작 |
 | `org.bluez.Error.InProgress` | 다른 연결 시도 진행 중. 자동 재시도됨 |
+| 슬립 카메라 일부가 안 깨어남 (`camera did not wake up`) | `doctor`의 `BlueZ Experimental` 확인 → NG면 `./scripts/bt_enable_experimental.sh` |
 | 카메라 연결 후 `camera did not approve the connection` | 카메라 화면 승인 팝업을 누르지 않음 |
