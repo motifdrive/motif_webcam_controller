@@ -106,6 +106,7 @@ python3 tools/osmo_sync_report.py /data/rec -o report.json     # 리포트 경�
 | `--organize` | 세션 폴더로 정리할 계획만 출력 (옮기지 않음) |
 | `--apply` | `--organize` 계획대로 실제로 옮김 |
 | `--undo` | 리포트에 기록된 정리를 되돌림 |
+| `--timecode` | 영상의 타임코드·생성 시각을 첫 프레임의 PC 시각으로 바꿈 (파일 직접 수정, 3-4). `--import`는 항상 적용 |
 | `--trim` | 세션마다 카메라별로 맞춘 영상을 만듦 (ffmpeg 필요) |
 | `--ffmpeg PATH` | ffmpeg 실행 파일 (기본: PATH에서 찾음) |
 | `--scan` | 연결된 SD 카드 목록 |
@@ -124,15 +125,17 @@ python3 tools/osmo_sync_report.py /data/rec --undo              # 원래 위치�
 ```
 /data/rec/
   S01_20261215-154805/
-    S01_82JXM9K00B734T_20261215154738_0001.MP4
+    S01_82JXM9K00B734T_20261215-154805.MP4   ← S<nn>_<시리얼>_<첫 프레임 PC 시각>
     S01_82JXM9P00B7CXJ_...
     S01_sync.json, S01_gps.csv    ← 공유할 때는 세션 폴더만 전달하면 됨
-  _unsynced/lrf/S01_82JXM9K00B734T_20261215154738_0001.LRF  ← 저해상도 미리보기(공유 불필요)
+  _unsynced/lrf/S01_82JXM9K00B734T_20261215-154805.LRF  ← 저해상도 미리보기(공유 불필요)
   _unsynced/82JXM9K00B734T_DJI_...MP4      ← 시각 데이터가 없어 동기화할 수 없는 파일
   sync_report.json                ← file = 새 경로, original_file = 원래 경로, organize.moves = 이동 기록
 ```
 
-- 세션 폴더 이름은 세션의 공통 시작 시각(PC 로컬 시간)이고, 파일 이름에 카메라 시리얼이 들어갑니다.
+- 세션 폴더 이름은 세션의 공통 시작 시각(PC 로컬 시간)이고, 파일 이름에는 카메라 시리얼과 **그 파일 첫 프레임의
+  PC 시각**이 들어갑니다 (순차로 시작했거나 나뉜 파일의 두 번째 조각이면 세션 시작과 다름). 카메라가 붙인 원래 이름(`DJI_<카메라 시계>_<번호>_D.MP4`, 카메라 시계는 PC와 수십 초까지
+  어긋남)은 `S01_sync.json`의 `camera_file`에 남습니다.
 - 옮길 자리에 같은 이름의 파일이 하나라도 있으면 아무것도 옮기지 않습니다. 같은 드라이브 안에서 이름만
   바꾸므로 복사 공간이 들지 않습니다.
 - 정리된 폴더에 다시 실행해도 됩니다 (이미 제자리면 옮기지 않음). `--undo`는 여러 번 정리한 것도 한 번에 처음
@@ -167,6 +170,25 @@ python3 tools/osmo_sync_report.py /data/rec --trim --ffmpeg /path/ffmpeg
 - `S01_sync.json`이 잘린 영상을 가리키도록 갱신됩니다 (`trimmed: true`, 원본은 `original_files`).
 - 잘린 영상에는 DJI 메타데이터(GPS)가 없습니다. GPS는 `S01_gps.csv`를 사용하세요.
 - 원본은 그대로 남으므로, 원본 크기만큼의 디스크 공간이 더 필요합니다.
+- 잘린 영상의 타임코드는 세션 시작의 PC 시각입니다 (모든 카메라 같은 값).
+
+### 3-4. 타임코드 (PC 시각, `--import`는 자동)
+
+```bash
+python3 tools/osmo_sync_report.py /data/rec --organize --apply --timecode
+```
+
+- 카메라가 쓰는 타임코드는 카메라마다 제각각인 값이고, 생성 시각·파일 이름의 시각은 카메라 시계라 PC와
+  수십 초까지 어긋납니다. `--timecode`는 영상마다 **타임코드 = 첫 프레임의 PC 로컬 시각**(`hh:mm:ss;ff`,
+  59.94 drop-frame), MP4 생성 시각 = 같은 시각(초 단위), 파일 수정 시각 = 녹화 끝 시각으로 바꿉니다.
+- 효과: DaVinci Resolve·Premiere 등에서 **타임코드로 멀티캠 동기화**하면 자르지 않은 영상 그대로 카메라가
+  맞습니다. 타임코드 차이 = `skip_frames` (S03 실측: 610·532프레임 일치). 화면에 글자가 찍히는 것은 아니고,
+  탐색기·일반 재생기에서는 보이지 않습니다. ffprobe/MediaInfo에서는 `timecode`로 보입니다.
+- 파일 안의 고정 크기 값만 덮어씁니다 (재인코딩 없음, 크기 그대로, 16 GB 파일도 즉시). (파일 이름의 시각은 정리할 때 이미 PC 시각)
+- 카메라의 원래 값은 `S01_sync.json`의 `camera_timecode`, `camera_created_utc`에 남습니다 (`timecode_set: true`).
+  한 번 적용한 폴더는 이후 실행에서도 타임코드를 계속 맞춥니다 (카메라가 나중에 추가되어 기준이 바뀌어도).
+- `--import`는 SD 카드가 아닌 **복사본**에 항상 적용합니다. 이미 복사해 둔 폴더에는 위처럼 `--timecode`를 줍니다
+  (그 폴더가 유일한 원본이면 주의: 타임코드·시각 값만 바뀌고 영상·GPS 데이터는 그대로입니다).
 
 ## 4. `osmo-ctl align` — SD 카드에서 바로 확인
 

@@ -5,7 +5,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
-from osmo_sync_report import Placed, Video, lsblk_partitions, place_session, trim_plan  # noqa: E402
+import struct  # noqa: E402
+from datetime import datetime  # noqa: E402
+
+from osmo_sync_report import (MP4_EPOCH, Placed, Video, lsblk_partitions, place_session, read_timecode,  # noqa: E402
+                              session_file_stem, tc_label, trim_plan, write_timecode)
 
 FPS = 59.94
 T0 = 1_800_000_000.0          # PC epoch seconds
@@ -116,3 +120,59 @@ def test_lsblk_finds_sd_cards_mounted_or_not():
       "mountpoint": null, "children": [{"name": "sdb1", "rm": true, "hotplug": true, "fstype": "exfat",
       "label": "SD_Card", "mountpoint": "/media/car/SD_Card", "size": "238G", "tran": null}]}]}"""
     assert [p["mounts"] for p in lsblk_partitions(old)] == [["/media/car/SD_Card"]]
+
+
+def test_drop_frame_labels_follow_the_wall_clock():
+    # 59.94 drop-frame: the first minute of every ten holds all 3600 labels, the others
+    # skip ;00-;03, so 1 h = 215784 frames = 01:00:00;00.
+    for n, want in [(0, "00:00:00;00"), (3599, "00:00:59;59"), (3600, "00:01:00;04"),
+                    (35963, "00:09:59;59"), (35964, "00:10:00;00"), (215784, "01:00:00;00")]:
+        assert tc_label(n, 60, True) == want
+    assert tc_label(1800, 30, True) == "00:01:00;02"
+    assert tc_label(125, 25, False) == "00:00:05:00"
+
+
+def _box(typ: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", 8 + len(payload)) + typ + payload
+
+
+def _mp4_with_timecode(counter: int, created: int) -> bytes:
+    """ftyp, mdat (the timecode sample), moov with a video-less tmcd track like the Osmo's."""
+    ftyp = _box(b"ftyp", b"isom\0\0\0\0")
+    mdat = _box(b"mdat", struct.pack(">I", counter))
+    hdr = struct.pack(">BxxxII", 0, created, created)          # version 0, creation, modification
+    entry = _box(b"tmcd", bytes(6) + struct.pack(">H", 1) + bytes(4) + struct.pack(">IIIBx", 3, 60000, 1001, 60))
+    stsd = _box(b"stsd", struct.pack(">II", 0, 1) + entry)
+    stco = _box(b"stco", struct.pack(">III", 0, 1, len(ftyp) + 8))
+    stsz = _box(b"stsz", struct.pack(">III", 0, 4, 1))
+    trak = _box(b"trak", _box(b"tkhd", hdr + bytes(20)) + _box(b"mdia", _box(b"mdhd", hdr + bytes(12)) + _box(
+        b"minf", _box(b"stbl", stsd + stsz + stco))))
+    return ftyp + mdat + _box(b"moov", _box(b"mvhd", hdr + bytes(88)) + trak)
+
+
+def test_timecode_rewritten_in_place(tmp_path):
+    path = tmp_path / "a.MP4"
+    path.write_bytes(_mp4_with_timecode(1000, MP4_EPOCH + 100))
+    size = path.stat().st_size
+    tc = read_timecode(path)
+    assert (tc.frame, tc.nframes, tc.drop, tc.created, len(tc.headers)) == (1000, 60, True, 100, 3)
+    t0 = datetime(2026, 12, 16, 16, 21, 44).timestamp() + 0.090   # 44.090 s (the S03 session start)
+    label = write_timecode(path, tc, t0, t0 + 20)
+    assert label == "16:21:44;07"                      # as the real camera M of S03
+    again = read_timecode(path)
+    assert again.label == label and again.created == int(t0)
+    assert path.stat().st_size == size and abs(path.stat().st_mtime - (t0 + 20)) < 1
+    # a camera starting 610 frames (10.177 s) earlier gets a counter 610 lower
+    other = tmp_path / "b.MP4"
+    other.write_bytes(_mp4_with_timecode(5, MP4_EPOCH))
+    write_timecode(other, read_timecode(other), t0 - 610 / (60000 / 1001), t0)
+    assert again.frame - read_timecode(other).frame == 610
+
+
+def test_session_file_named_by_pc_start():
+    e = {"file": "_incoming/82JXM9K00B734T/DJI_20261216162113_0005_D.MP4",
+         "frame0_pc_local": "2026-12-16T16:21:33.913+09:00"}
+    assert session_file_stem("S03", "82JXM9K00B734T", e) == "S03_82JXM9K00B734T_20261216-162133"
+    # a second run, or a file named by an earlier version, gets the same name
+    for old in ("S03_82JXM9K00B734T_20261216-162133_0005.MP4", "S01_82JXM9K00B734T_20261216162113_0005.MP4"):
+        assert session_file_stem("S03", "82JXM9K00B734T", dict(e, file=old)) == "S03_82JXM9K00B734T_20261216-162133"

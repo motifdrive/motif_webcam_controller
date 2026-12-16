@@ -13,7 +13,7 @@ names or mounting positions: cameras move between mounts when batteries and SD
 cards are swapped, the serial never changes.
 
 Usage:
-    python3 osmo_sync_report.py SOURCE [-o report.json] [--organize [--apply]] [--trim [--ffmpeg PATH]]
+    python3 osmo_sync_report.py SOURCE [-o report.json] [--organize [--apply]] [--timecode] [--trim [--ffmpeg PATH]]
     python3 osmo_sync_report.py SOURCE [-o report.json] --undo
     python3 osmo_sync_report.py --scan
     python3 osmo_sync_report.py --import TARGET [CARD ...] [--trim [--ffmpeg PATH]]
@@ -22,7 +22,7 @@ SOURCE: a folder with all MP4 files (flat), or with one sub-folder per camera
 (any names, any depth). LRF proxy files are ignored.
 
 --organize prints a plan to move the files into
-    S<nn>_<common start, local>/S<nn>_<serial>_<DJI time>_<no>.MP4
+    S<nn>_<common start, local>/S<nn>_<serial>_<PC start of the file, local>.MP4
 their LRF proxies into _unsynced/lrf/ (a session folder holds only what is shared)
 and files without time marks into _unsynced/<serial>_<original name>. Add --apply to move; nothing moves if any target already exists.
 The moves are kept in the report; --undo puts the files back.
@@ -37,6 +37,15 @@ the common range) into <session folder>/synced/, one video per camera file (a
 split recording stays split; no re-encoding, frame exact through an MP4 edit
 list; needs ffmpeg) and points Snn_sync.json at them. The trimmed videos carry
 no DJI metadata: use Snn_gps.csv.
+
+--timecode sets, in place, the timecode track and creation times of every video
+to the local PC time of its first frame (the camera writes a free-running
+timecode that differs per camera, and its own clock), and the file modification
+time to the end of the recording. Editors that sync by timecode then line the
+cameras up without cutting. Only fixed-size fields change: no re-encode, same
+file size; the camera's values are kept in Snn_sync.json. Once set, later runs
+keep the timecodes up to date. --import does this on its copies always; trimmed
+videos always get the timecode of their first frame.
 
 --scan lists the mounted SD cards (drives with MP4 files under DCIM) with their
 camera serials. --import TARGET copies the cards' new files (never changing the
@@ -73,7 +82,7 @@ from typing import BinaryIO, Iterator
 if sys.version_info < (3, 11):
     sys.exit("Python 3.11 이상이 필요합니다 (3.12 권장). 현재: " + sys.version.split()[0])
 
-TOOL_VERSION = "1.0"
+TOOL_VERSION = "1.1"
 MIN_EVENTS = 5
 # osmo-ctl pushes hour = UTC + 8 (DJI demo convention); the camera stores the
 # pushed hour - 9, i.e. stored time = UTC - 1 h. Change with --stored-utc-offset.
@@ -108,7 +117,8 @@ def _find(buf: bytes, off: int, end: int, path: list[str]) -> Iterator[tuple[int
                 yield from _find(buf, s, e, path[1:])
 
 
-def _read_moov(f: BinaryIO) -> bytes:
+def _moov_span(f: BinaryIO) -> tuple[int, int]:
+    """File offset and size of the moov box."""
     f.seek(0, 2)
     size = f.tell()
     off = 0
@@ -121,12 +131,17 @@ def _read_moov(f: BinaryIO) -> bytes:
         elif sz == 0:
             sz = size - off
         if typ == b"moov":
-            f.seek(off)
-            return f.read(sz)
+            return off, sz
         if sz < 8:
             break
         off += sz
     raise ValueError("MP4 moov box 없음 (MP4가 아니거나 녹화가 정상 종료되지 않음)")
+
+
+def _read_moov(f: BinaryIO) -> bytes:
+    off, size = _moov_span(f)
+    f.seek(off)
+    return f.read(size)
 
 
 def read_meta_track(path: Path, max_samples: int | None = None) -> tuple[list[bytes], list[float]] | None:
@@ -304,6 +319,115 @@ def read_video(path: Path) -> Video:
     dts = [b - a for a, b in zip(times, times[1:]) if b > a]
     v.fps = round(1 / statistics.median(dts), 3) if dts else 0.0
     return v
+
+
+# ================================================================== timecode
+# The Osmo writes a timecode track (tmcd: one 4-byte sample, the frame counter of the
+# first frame) holding a free-running value that differs per camera, and creation times
+# from its own clock. Setting both to the PC time of the first frame lets editors that
+# sync by timecode (DaVinci Resolve, Premiere) line the cameras up without cutting. Only
+# fixed-size fields are overwritten in place: no re-encode, the file size stays the same.
+MP4_EPOCH = 2_082_844_800      # 1904-01-01 (MP4 time 0) -> 1970-01-01, seconds
+
+
+@dataclass
+class Timecode:
+    frame: int              # counter of the first frame
+    timescale: int
+    frame_duration: int     # 60000 / 1001 = 59.94 fps
+    nframes: int            # frames per timecode second (60)
+    drop: bool              # drop-frame counting (label hh:mm:ss;ff follows the wall clock)
+    created: int            # creation time of the movie header (Unix s)
+    sample_pos: int         # file offset of the counter
+    headers: list[tuple[int, int]]   # (file offset, version) of mvhd / tkhd / mdhd
+
+    @property
+    def label(self) -> str:
+        return tc_label(self.frame, self.nframes, self.drop)
+
+
+def tc_label(n: int, nframes: int, drop: bool) -> str:
+    """hh:mm:ss:ff (or ;ff drop-frame) of frame counter n."""
+    if drop:                    # skip labels ;00..;03 (at 60) each minute except every 10th
+        d = round(nframes / 15)
+        per_min = nframes * 60 - d
+        per_10 = per_min * 10 + d
+        tens, rest = divmod(n, per_10)
+        n += 9 * d * tens + (d * ((rest - d) // per_min) if rest > d else 0)
+    s = n // nframes
+    return f"{s // 3600 % 24:02d}:{s // 60 % 60:02d}:{s % 60:02d}{';' if drop else ':'}{n % nframes:02d}"
+
+
+def tc_count(t: float, tc: Timecode) -> int:
+    """Frame counter whose label is the local time of day of Unix time t. Drop-frame labels
+    follow the wall clock at the real rate (59.94); non-drop ones count nframes per second."""
+    local = datetime.fromtimestamp(t).astimezone()
+    secs = local.hour * 3600 + local.minute * 60 + local.second + local.microsecond / 1e6
+    rate = tc.timescale / tc.frame_duration if tc.drop else tc.nframes
+    return round(secs * rate)
+
+
+def read_timecode(path: Path) -> Timecode | None:
+    with open(path, "rb") as f:
+        base, size = _moov_span(f)
+        f.seek(base)
+        moov = f.read(size)
+        headers = [(s, moov[s]) for s, _ in _find(moov, 8, len(moov), ["mvhd"])]
+        found = None
+        for ts, te in _find(moov, 8, len(moov), ["trak"]):
+            headers += [(s, moov[s]) for s, _ in _find(moov, ts, te, ["tkhd"])]
+            headers += [(s, moov[s]) for s, _ in _find(moov, ts, te, ["mdia", "mdhd"])]
+            stbl = next(_find(moov, ts, te, ["mdia", "minf", "stbl"]), None)
+            stsd = stbl and next(_find(moov, *stbl, ["stsd"]), None)
+            if not stsd or moov[stsd[0] + 12:stsd[0] + 16] != b"tmcd":
+                continue
+            e = stsd[0] + 8                                    # the sample entry
+            flags, timescale, fdur, nframes = struct.unpack(">IIIB", moov[e + 20:e + 33])
+            co = next(_find(moov, *stbl, ["stco"]), None)
+            if co:
+                pos = struct.unpack(">I", moov[co[0] + 8:co[0] + 12])[0]
+            else:
+                co = next(_find(moov, *stbl, ["co64"]))
+                pos = struct.unpack(">Q", moov[co[0] + 8:co[0] + 16])[0]
+            found = (flags, timescale, fdur, nframes, pos)
+        if found is None or not headers:
+            return None
+        flags, timescale, fdur, nframes, pos = found
+        f.seek(pos)
+        frame = struct.unpack(">I", f.read(4))[0]
+    s, ver = headers[0]
+    created = struct.unpack(">Q" if ver == 1 else ">I", moov[s + 4:s + (12 if ver == 1 else 8)])[0] - MP4_EPOCH
+    return Timecode(frame, timescale, fdur, nframes, bool(flags & 1), created, pos,
+                    [(base + s, v) for s, v in headers])
+
+
+def fps_timecode(fps: float) -> Timecode:
+    """Timecode parameters for a frame rate, as the Osmo (and ffmpeg) use them: 59.94 and
+    29.97 count drop-frame."""
+    nominal = round(fps)
+    drop = nominal in (30, 60) and abs(fps - nominal) > 0.01
+    return Timecode(0, nominal * 1000 if drop else nominal, 1001 if drop else 1, nominal, drop, 0, 0, [])
+
+
+def trim_timecode(sd: "SessionData", session_frame: int) -> str:
+    """Timecode of a session frame (the local PC time of that moment)."""
+    tc = fps_timecode(sd.fps)
+    return tc_label(tc_count(sd.common_start + session_frame / sd.fps, tc), tc.nframes, tc.drop)
+
+
+def write_timecode(path: Path, tc: Timecode, frame0: float, end: float) -> str:
+    """Timecode and creation times := PC time of the first frame (frame0, Unix s), file
+    modification time := end of the recording. Returns the new timecode label."""
+    n = tc_count(frame0, tc)
+    t = int(frame0) + MP4_EPOCH
+    with open(path, "r+b") as f:
+        f.seek(tc.sample_pos)
+        f.write(struct.pack(">I", n))
+        for pos, ver in tc.headers:
+            f.seek(pos + 4)
+            f.write(struct.pack(">QQ", t, t) if ver == 1 else struct.pack(">II", t, t))
+    os.utime(path, (end, end))
+    return tc_label(n, tc.nframes, tc.drop)
 
 
 # ================================================================== timing
@@ -519,6 +643,7 @@ def build_report(src: Path, stored_offset_h: float, progress=lambda msg: None,
                 first_frame = round((p.frame0 - common_start) * fps)
                 files.append({
                     "file": v.path.relative_to(src).as_posix() if src.is_dir() else v.path.name,
+                    "camera_file": v.path.name if _DJI_TIME.match(v.path.name) else None,
                     "fps": v.fps,
                     "duration_s": round(v.duration, 3),
                     "frames": v.frames,
@@ -592,13 +717,12 @@ def _safe(name: str) -> str:
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in name) or "unknown"
 
 
-def _core_name(stem: str, label: str) -> str:
-    """Recording time + number from the DJI name (DJI_20261215154738_0001_D -> 20261215154738_0001);
-    a name this tool already gave keeps its core, so a second run gives the same name."""
-    m = re.search(r"(\d{14}_\d{4})", stem)
-    if m:
-        return m.group(1)
-    return re.sub(rf"^S\d+_{re.escape(label)}_", "", stem)
+def session_file_stem(tag: str, serial: str, entry: dict) -> str:
+    """S<nn>_<serial>_<PC time of the file's first frame, local>. Unique: one camera cannot
+    start two files in the same second (the parts of a split recording are ~34 min apart).
+    The camera's own name is kept in Snn_sync.json (camera_file)."""
+    start = datetime.fromisoformat(entry["frame0_pc_local"]).strftime("%Y%m%d-%H%M%S")
+    return f"{tag}_{_safe(serial)}_{start}"
 
 
 def _sidecars(mp4: Path) -> list[Path]:
@@ -609,7 +733,7 @@ def _sidecars(mp4: Path) -> list[Path]:
 
 def plan_organize(rep: dict, src: Path) -> list[dict]:
     """Moves (paths relative to src) that put the files into
-    S<nn>_<common start>/S<nn>_<serial>_<DJI time>_<no>.<ext>, unsynced files into
+    S<nn>_<common start>/S<nn>_<serial>_<PC start of the file>.<ext>, unsynced files into
     _unsynced/<serial>_<original name>. The serial is in the name (and in the video), so
     there is no folder per camera. The LRF proxies of synced files go to _unsynced/lrf/:
     a session folder holds only what is shared (videos, Snn_sync.json, Snn_gps.csv)."""
@@ -625,10 +749,8 @@ def plan_organize(rep: dict, src: Path) -> list[dict]:
     for s in rep["sessions"]:
         tag = f"S{s['session']:02d}"
         for c in s["cameras"]:
-            label = _safe(c["serial"])
             for f in c["files"]:
-                core = _core_name(Path(f["file"]).stem, label)
-                add(f["file"], Path(s["folder"]), f"{tag}_{label}_{core}",
+                add(f["file"], Path(s["folder"]), session_file_stem(tag, c["serial"], f),
                     Path(s.get("base", "")) / UNSYNCED_DIR / LRF_DIR)
     for k in rep["skipped"]:
         label = _safe(k.get("serial") or "unknown")
@@ -748,6 +870,12 @@ FILE_FIELDS = {
     "skip_frames": "first file of each camera only: frames to skip from its start so it is aligned with the "
                    "other cameras (= -first_session_frame, 0 for the reference camera)",
     "frames": "number of frames in the file",
+    "camera_file": "the file's name as the camera wrote it on the SD card (DJI_<camera clock>_<no>_D.MP4)",
+    "timecode": "start timecode of the file = local PC time of its first frame (hh:mm:ss;ff, drop-frame "
+                "59.94). Editors that sync by timecode line the cameras up with it",
+    "camera_timecode": "the timecode the camera had written (a free-running value, different per camera); "
+                       "replaced by timecode",
+    "camera_created_utc": "creation time the camera had written (its own clock); replaced by the PC time",
 }
 GPS_COLUMNS = {
     "session_frame": "frame on the session timeline (0 = common start); file frame = session_frame - first_session_frame",
@@ -827,15 +955,63 @@ def _previous_trim(json_path: Path, sd: SessionData) -> tuple[Trimmed | None, li
     return None, [v for v in videos if v.exists()]
 
 
+def _previous_files(old: dict) -> dict[tuple[str, int], dict]:
+    """The camera files of the previous session JSON by (serial, frames): their names may
+    have changed since (a PC start crossing a second), the frame count does not."""
+    out = {}
+    for c in old.get("cameras", []):
+        for f in c.get("original_files") or c.get("files", []):
+            out[(c["serial"], f.get("frames"))] = f
+    return out
+
+
+def _set_timecodes(src: Path, sd: SessionData, folder: Path, old: dict, progress) -> dict[str, dict]:
+    """Writes the PC-time timecode into every camera file of the session (in place). ->
+    file (relative to folder) -> the JSON fields. The camera's own values come from the
+    previous JSON once the file was rewritten."""
+    before = _previous_files(old)
+    out = {}
+    for serial, parts in sd.cams.items():
+        for p, _, e in parts:
+            path = src / e["file"]
+            rel = _rel(path, folder)
+            prev = before.get((serial, p.video.frames), {})
+            try:
+                tc = read_timecode(path)
+            except (OSError, ValueError, struct.error) as ex:
+                progress(f"타임코드 건너뜀 ({rel}): {ex}")
+                continue
+            if tc is None:
+                progress(f"타임코드 트랙 없음: {rel}")
+                continue
+            if "camera_timecode" in prev:
+                cam_tc, cam_created = prev["camera_timecode"], prev.get("camera_created_utc")
+            else:
+                cam_tc, cam_created = tc.label, _iso(tc.created)
+            label = write_timecode(path, tc, p.frame0, p.end)
+            if cam_tc == label and "camera_timecode" not in prev:   # already rewritten, camera value lost
+                cam_tc = cam_created = None
+            out[rel] = {"timecode": label, "camera_timecode": cam_tc, "camera_created_utc": cam_created}
+    return out
+
+
 def write_session_files(src: Path, sd: SessionData, trimmed: Trimmed | None,
-                        progress=lambda m: None) -> Path:
+                        progress=lambda m: None, timecode: bool = False) -> Path:
     """<session folder>/Snn_sync.json + Snn_gps.csv. trimmed: the cut videos made by --trim
-    in this run; without it, those of an earlier --trim are kept while they still fit."""
+    in this run; without it, those of an earlier --trim are kept while they still fit.
+    timecode: write the PC time into the camera files' timecode (in place); done anyway
+    once an earlier run did it, so the timecodes keep up with the session."""
     info = sd.info
     tag = f"S{info['session']:02d}"
     folder = src / info["folder"]
     folder.mkdir(parents=True, exist_ok=True)
     json_path, csv_path = folder / f"{tag}_sync.json", folder / f"{tag}_gps.csv"
+    try:
+        old = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old = {}
+    tcs = _set_timecodes(src, sd, folder, old, progress) if timecode or old.get("timecode_set") else {}
+    before = _previous_files(old)
 
     if trimmed is None:
         trimmed, stale = _previous_trim(json_path, sd)
@@ -859,6 +1035,10 @@ def write_session_files(src: Path, sd: SessionData, trimmed: Trimmed | None,
             if i == 0:
                 f["skip_frames"] = max(0, -first)
             f["frames"] = p.video.frames
+            cam_file = e.get("camera_file") or before.get((serial, p.video.frames), {}).get("camera_file")
+            if cam_file:
+                f["camera_file"] = cam_file
+            f.update(tcs.get(f["file"], {}))
             originals.append(f)
         cam = {"serial": serial, "model": sd.cams[serial][0][0].video.model}
         if trimmed:
@@ -868,6 +1048,8 @@ def write_session_files(src: Path, sd: SessionData, trimmed: Trimmed | None,
                 if i == 0:
                     f["skip_frames"] = 0
                 f["frames"] = frames
+                if tcs:
+                    f["timecode"] = trim_timecode(sd, first)
                 cam["files"].append(f)
             cam["original_files"] = originals
         else:
@@ -889,6 +1071,7 @@ def write_session_files(src: Path, sd: SessionData, trimmed: Trimmed | None,
         "camera_count": len(cams),
         "serials": [c["serial"] for c in cams],
         "trimmed": bool(trimmed),
+        "timecode_set": bool(tcs),
         "how_to_use": [
             "Session frame 0 is the same moment in every camera (the moment the last camera started).",
             "To align the videos: skip the first skip_frames frames of each camera's first file; "
@@ -903,7 +1086,12 @@ def write_session_files(src: Path, sd: SessionData, trimmed: Trimmed | None,
             "frame the GPS/RTK values osmo-ctl sent them while recording; this file is that data, "
             "read out of the videos (the same for every camera). Trimmed videos no longer carry it.",
             "Paths are relative to this file.",
-        ],
+        ] + ([
+            "timecode_set = true: the timecode of every video was set to the local PC time of its first frame "
+            "(the camera's own value is kept in camera_timecode). Editors that sync by timecode (DaVinci "
+            "Resolve, Premiere) line the cameras up without cutting; session frame 0 has timecode "
+            f"{trim_timecode(sd, 0)}.",
+        ] if tcs else []),
         "gps_csv": csv_path.name,
         "file_fields": FILE_FIELDS,
         "gps_columns": GPS_COLUMNS,
@@ -959,7 +1147,8 @@ def trim_session(src: Path, sd: SessionData, ffmpeg: str, progress=lambda m: Non
             start = max(0.0, skip / sd.fps - 0.0005)
             dur = count / sd.fps - 0.001
             cmd = [ffmpeg, "-v", "error", "-y", "-ss", f"{start:.6f}", "-i", str(src / files[i][2]["file"]),
-                   "-t", f"{dur:.6f}", "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(tmp)]
+                   "-t", f"{dur:.6f}", "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                   "-timecode", trim_timecode(sd, first), str(tmp)]
             progress(f"자르는 중: {dst.relative_to(src).as_posix()}")
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True)
@@ -1387,7 +1576,7 @@ def run_import(args, progress) -> int:
     files_of: dict[str, list[str]] = {}
     for sd in data:
         trimmed = trim_session(target, sd, ffmpeg, progress) if ffmpeg else None
-        j = write_session_files(target, sd, trimmed, progress)
+        j = write_session_files(target, sd, trimmed, progress, timecode=True)
         sd.info["sync_json"] = j.relative_to(target).as_posix()
         files_of.setdefault(sd.info["base"], []).append(sd.info["sync_json"])
     for day in sorted(days):
@@ -1444,6 +1633,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="리포트(-o 또는 SOURCE/sync_report.json)에 기록된 정리를 되돌림")
     ap.add_argument("--trim", action="store_true",
                     help="세션마다 카메라별로 맞춘 영상을 <세션 폴더>/synced/ 에 만듦 (ffmpeg 필요, 재인코딩 없음)")
+    ap.add_argument("--timecode", action="store_true",
+                    help="영상 파일의 타임코드·생성 시각을 첫 프레임의 PC 시각으로 바꿈 (파일을 직접 수정, "
+                         "재인코딩 없음). --import 는 사본에 항상 적용")
     ap.add_argument("--ffmpeg", metavar="PATH", help="ffmpeg 실행 파일 (기본: PATH에서 찾음)")
     ap.add_argument("--scan", action="store_true", help="연결된 SD 카드(DCIM 폴더에 MP4가 있는 드라이브) 목록")
     ap.add_argument("--mount", action="store_true",
@@ -1536,7 +1728,7 @@ def main(argv: list[str] | None = None) -> int:
         rep["session_files"] = []
         for sd in data:
             trimmed = trim_session(src, sd, ffmpeg, progress) if ffmpeg else None
-            j = write_session_files(src, sd, trimmed, progress)
+            j = write_session_files(src, sd, trimmed, progress, timecode=args.timecode)
             rep["session_files"].append(j.relative_to(src).as_posix())
             sd.info["sync_json"] = rep["session_files"][-1]
         if not args.quiet and data:

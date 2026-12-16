@@ -1,6 +1,6 @@
 [project]
 name = "osmo-ctl"
-version = "0.3.0"
+version = "0.4.0"
 description = "Multi-camera controller for DJI Osmo Action (DJI R SDK over BLE)"
 requires-python = ">=3.10"
 dependencies = [
