@@ -22,9 +22,70 @@
 | `tools/osmo_sync_report.py` (권장) | Python 3.11+ 만 (pip 설치 불필요), `--trim`은 ffmpeg | 녹화 파일만으로 세션 구분, 카메라별 오프셋, 파일 정리, GPS CSV, 맞춘 영상 만들기. **CAR-PC 없이 영상만 있는 PC(Windows 포함)에서 실행 가능** |
 | `osmo-ctl align` | osmo-ctl 설치 | SD 카드를 바로 읽어 카메라 간 시작 차이와 잘라야 할 프레임 수를 빠르게 확인 |
 
-일반적인 순서: **SD 카드 회수 → 한 폴더로 복사 → `osmo_sync_report.py --organize --apply` → (필요하면) `--trim`**
+일반적인 순서: **SD 카드를 리더로 PC에 연결 → `osmo_sync_report.py --import <저장소>` → (필요하면) `--trim`**
+(이미 한 폴더에 복사해 둔 영상은 `--organize --apply`로 정리)
 
 ## 3. `osmo_sync_report.py` — 동기화 리포트
+
+### 3-0. SD 카드에서 바로 가져오기 (`--scan`, `--import`)
+
+카드 리더 여러 개로 SD 카드를 PC에 연결한 뒤:
+
+```bat
+python tools\osmo_sync_report.py --scan                              :: 연결된 SD 카드 목록
+python tools\osmo_sync_report.py --import D:\data\osmo               :: 연결된 카드 전부 가져오기
+python tools\osmo_sync_report.py --import D:\data\osmo E:\ F:\       :: 카드 지정
+python tools\osmo_sync_report.py --import D:\data\osmo --trim        :: 가져오면서 맞춘 영상까지
+```
+
+```
+  E:\          SD_Card   256 GB (사용 0.3 GB)  82JXM9P00B7CXJ   MP4 2개  2026-12-16 14:47 ~ 2026-12-16 15:46  새 파일 2개
+  F:\          SD_Card   256 GB (사용 0.3 GB)  82JXM9M00B7AAW   MP4 2개  2026-12-16 14:46 ~ 2026-12-16 15:46  새 파일 2개
+```
+
+- SD 카드 = `DCIM` 폴더에 MP4가 있는 드라이브. 카드가 없는 리더 슬롯은 건너뜁니다. 카드는 볼륨 이름이 아니라
+  영상에 기록된 **카메라 시리얼**로 구분합니다.
+- **카드는 건드리지 않습니다 (복사만).** 카드 정리는 카메라에서 포맷하세요.
+- 카드마다 동시에 복사합니다 (리더를 서로 다른 USB 포트에 꽂으면 빠름, UHS-I 리더 기준 카드당 ~90 MB/s).
+  복사 후 크기를 확인하고, 이미 가져온 파일(`import_log.jsonl`)은 건너뛰므로 중간에 끊겨도 다시 실행하면 이어서 합니다.
+- 저장소 구조 (날짜 = 세션 시작의 PC 날짜):
+
+```
+D:\data\osmo\
+  20261216\
+    S01_20261216-144652\              ← 세션 폴더: 3-1과 같음 (영상, S01_sync.json, S01_gps.csv, synced/)
+    S02_...\
+    _unsynced\ (lrf\)                 ← 시각 데이터 없는 영상, LRF 미리보기 (공유 불필요)
+    sync_report.json                  ← 그날의 종합 리포트
+  cameras.json                        ← 지금까지 가져온 카메라 시리얼
+  import_log.jsonl                    ← 가져온 카드 파일 기록
+```
+
+- **카드를 나눠 가져와도 됩니다** (리더가 카메라 수보다 적을 때, 카드를 나중에 회수했을 때, 카메라가 늘었을 때).
+  가져올 때마다 그날 폴더 전체를 다시 분석해서, 나중에 들어온 카메라도 같은 시간의 기존 세션에 합쳐집니다.
+  기존 세션 폴더의 이름·번호는 그대로 유지하고 `S01_sync.json`/`S01_gps.csv`만 다시 만듭니다
+  (세션 시작이 바뀌어 맞지 않게 된 이전 `--trim` 영상은 지우고 알려줌 → `--trim` 다시 실행).
+- 세션마다 **카메라 대수와 시리얼**을 기록합니다 (`camera_count`, `serials`). 처음 보는 시리얼의 카메라가 들어오면
+  알려줍니다: `※ 새 카메라 82JXM9M00B7AAW (…): 20261216/S01_20261216-144652 (1→2대, 기존 세션)`.
+- **WSL에서는 SD 카드가 보이지 않습니다** (부팅 후 꽂은 이동식 드라이브는 자동 연결 안 됨). Windows용
+  Python 3.11+로 실행하세요.
+
+**Linux (CAR-PC, Ubuntu 24.04)** — 같은 스크립트, 시스템 Python 3.12로 실행합니다 (pip 설치 불필요).
+
+```bash
+python3 tools/osmo_sync_report.py --scan                       # 카드 목록 (마운트 안 된 카드도 알려줌)
+python3 tools/osmo_sync_report.py --import /data/osmo           # 마운트된 카드 전부 가져오기
+python3 tools/osmo_sync_report.py --import /data/osmo --mount   # 마운트 안 된 카드를 읽기 전용으로 마운트한 뒤 가져오기
+python3 tools/osmo_sync_report.py --import /data/osmo /media/$USER   # 그 폴더 아래 카드 전부
+```
+
+- 데스크톱에 로그인해 있으면 카드를 꽂을 때 `/media/<사용자>/SD_Card`, `SD_Card1` …로 자동 마운트됩니다
+  (볼륨 이름이 같아서 뒤에 숫자가 붙음). 카드는 `lsblk`로 찾으므로 다른 위치에 마운트해도 됩니다.
+- ssh로만 접속하는 등 자동 마운트가 안 되면 `--scan`이 `마운트되지 않은 SD 카드: /dev/sdc1 …`로 알려줍니다.
+  `--mount`는 `udisksctl mount -o ro`로 **읽기 전용** 마운트합니다. 권한 오류(`Not authorized`)가 나면
+  `sudo mkdir -p /mnt/sd1 && sudo mount -o ro /dev/sdc1 /mnt/sd1` 후 `--import /data/osmo /mnt/sd1`.
+- 다 쓴 카드는 `udisksctl unmount -b /dev/sdc1` (또는 파일 관리자의 꺼내기) 후 뺍니다.
+- `--trim`을 쓰려면 `sudo apt install ffmpeg`.
 
 ```bash
 python3 tools/osmo_sync_report.py /data/rec                    # 리포트: /data/rec/sync_report.json
@@ -47,6 +108,8 @@ python3 tools/osmo_sync_report.py /data/rec -o report.json     # 리포트 경�
 | `--undo` | 리포트에 기록된 정리를 되돌림 |
 | `--trim` | 세션마다 카메라별로 맞춘 영상을 만듦 (ffmpeg 필요) |
 | `--ffmpeg PATH` | ffmpeg 실행 파일 (기본: PATH에서 찾음) |
+| `--scan` | 연결된 SD 카드 목록 |
+| `--import TARGET` | SD 카드의 영상을 `TARGET/<날짜>/` 로 복사·정리 (카드 경로를 주지 않으면 연결된 카드 전부) |
 | `-q` | 요약 출력 생략 |
 | `--stored-utc-offset HOURS` | 카메라에 저장된 시각 − UTC (기본 −1, osmo-ctl 송신 규칙). 보통 바꿀 일 없음 |
 
@@ -94,8 +157,10 @@ python3 tools/osmo_sync_report.py /data/rec --trim                       # ffmpe
 python3 tools/osmo_sync_report.py /data/rec --trim --ffmpeg /path/ffmpeg
 ```
 
-- 세션마다 카메라별로 `S01_<시작시각>/synced/S01_<시리얼>.MP4` 하나: 세션 프레임 0부터 공통 끝까지, 모든 카메라가
-  같은 프레임 수. 분할된 영상은 이어 붙입니다.
+- 세션마다 카메라별로 `S01_<시작시각>/synced/S01_<시리얼>.MP4`: 세션 프레임 0부터 공통 끝까지.
+- 카메라가 나눈 긴 녹화(16 GiB)는 **조각별로** 자릅니다 (`S01_<시리얼>_p1.MP4`, `_p2.MP4` …, JSON에 조각마다
+  `first_session_frame`). 이어 붙이면 파일 경계에서 프레임이 빠진 카메라(실측 3프레임)는 프레임을 세는 도구에서
+  그만큼 어긋나기 때문입니다.
 - 재인코딩 없이 복사만 하므로 빠르고 화질 손실이 없습니다. 자르는 위치가 키프레임(1초 간격) 사이라 MP4 edit
   list로 정확한 프레임부터 재생되게 합니다 (ffmpeg/OpenCV/VLC 등은 지원, edit list를 무시하는 도구는 최대 1초
   앞부분이 더 보임).
@@ -126,4 +191,6 @@ osmo-ctl align /mnt/e/DCIM/DJI_001              # WSL: Windows E: 드라이브
 | `age_s`가 2초를 넘는 구간 | 그 구간에 송신이 끊김 (BLE 연결 끊김 등). 앞뒤 시각 표시로 정렬은 유지됨 |
 | `--trim`이 ffmpeg를 못 찾음 | ffmpeg 설치(`sudo apt install ffmpeg`) 또는 `--ffmpeg <경로>` |
 | 잘린 영상 앞부분이 최대 1초 더 보임 | 재생 도구가 MP4 edit list를 무시함. ffmpeg/VLC/OpenCV로 확인 |
-| 정리를 잘못함 | `--undo`로 처음 위치로 되돌림 |
+| 정리를 잘못함 | `--undo`로 처음 위치로 되돌림 (`--import`는 카드 원본이 그대로 있으므로 저장소 폴더를 지우고 다시 가져오면 됨) |
+| `--scan`에 카드가 안 나옴 | WSL에서 실행함 → Windows용 Python으로 실행. 또는 카드에 `DCIM` 폴더/MP4가 없음 |
+| 가져온 파일을 다시 가져오고 싶음 | 저장소의 `import_log.jsonl`에서 그 줄을 지우고 다시 `--import` |

@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
-from osmo_sync_report import Placed, Video, concat_list, place_session  # noqa: E402
+from osmo_sync_report import Placed, Video, lsblk_partitions, place_session, trim_plan  # noqa: E402
 
 FPS = 59.94
 T0 = 1_800_000_000.0          # PC epoch seconds
@@ -65,16 +65,54 @@ def test_part_without_shared_marks_continues_previous_part():
     assert placed["A2.MP4"].frame0 == placed["A1.MP4"].end
 
 
-def test_concat_list_keeps_session_time_of_each_part(tmp_path):
-    # Checked against ffmpeg 9 on clips like the camera's (HEVC-like GOP of 60, no B
-    # frames): with -copyts every output frame lands on its session time.
-    entry = lambda name, frames: {"file": name, "frames": frames}  # noqa: E731
-    files = [(None, -20, entry("a1.MP4", 1000)), (None, 983, entry("a2.MP4", 500)),  # 3 frames dropped
-             (None, 1476, entry("a3.MP4", 400))]                                      # overlaps by 7 frames
-    start = 20 / FPS - 0.0005
-    lines = concat_list(files, tmp_path, FPS, start).splitlines()
-    assert lines[0].endswith("a1.MP4'") and lines[1] == f"inpoint {start:.6f}"
-    assert lines[2] == f"duration {1003 / FPS - start:.6f}"          # from the inpoint to part 2
-    assert lines[3].endswith("a2.MP4'") and lines[4] == f"duration {493 / FPS:.6f}"
-    assert lines[5] == f"outpoint {492.5 / FPS:.6f}"
-    assert lines[6].endswith("a3.MP4'") and len(lines) == 7
+def test_trim_plan_cuts_each_split_part_on_its_own_session_frames():
+    # Camera started 20 frames early; part 2 starts 3 frames after part 1 ends (dropped at
+    # the split); part 3 overlaps part 2 by 7 frames; the session ends inside part 3.
+    parts = [(-20, 1000), (983, 500), (1476, 400)]
+    plan = trim_plan(parts, session_frames=1800)
+    assert plan == [
+        (0, 20, 980, 0),        # skip 20, keep session frames 0..979
+        (1, 0, 493, 983),       # whole part up to the next part's first frame (overlap dropped)
+        (2, 0, 324, 1476),      # up to the end of the session
+    ]
+    # every kept frame keeps its session frame: no part is shifted by the dropped frames
+    assert all(first == parts[i][0] + skip for i, skip, _, first in plan)
+
+
+def test_trim_plan_skips_parts_outside_the_session():
+    assert trim_plan([(-500, 400), (-100, 300)], session_frames=150) == [(1, 100, 150, 0)]
+    assert trim_plan([(0, 100), (100, 50)], session_frames=100) == [(0, 0, 100, 0)]
+
+
+def test_lsblk_finds_sd_cards_mounted_or_not():
+    # Ubuntu 24.04 (util-linux 2.39): two USB readers (one card automounted, one not),
+    # the laptop's own SD slot (mmcblk), the system NVMe disk and an empty reader slot.
+    lsblk = """{"blockdevices": [
+      {"path": "/dev/nvme0n1", "rm": false, "hotplug": false, "fstype": null, "label": null,
+       "mountpoints": [null], "size": "477G", "tran": "nvme", "children": [
+         {"path": "/dev/nvme0n1p1", "rm": false, "hotplug": false, "fstype": "vfat", "label": null,
+          "mountpoints": ["/boot/efi"], "size": "1G", "tran": null}]},
+      {"path": "/dev/sdb", "rm": true, "hotplug": true, "fstype": null, "label": null,
+       "mountpoints": [null], "size": "238.3G", "tran": "usb", "children": [
+         {"path": "/dev/sdb1", "rm": true, "hotplug": true, "fstype": "exfat", "label": "SD_Card",
+          "mountpoints": ["/media/car/SD_Card"], "size": "238.3G", "tran": null}]},
+      {"path": "/dev/sdc", "rm": true, "hotplug": true, "fstype": null, "label": null,
+       "mountpoints": [null], "size": "238.3G", "tran": "usb", "children": [
+         {"path": "/dev/sdc1", "rm": true, "hotplug": true, "fstype": "exfat", "label": "SD_Card",
+          "mountpoints": [null], "size": "238.3G", "tran": null}]},
+      {"path": "/dev/sdd", "rm": true, "hotplug": true, "fstype": null, "label": null,
+       "mountpoints": [null], "size": "0B", "tran": "usb"},
+      {"path": "/dev/mmcblk0", "rm": false, "hotplug": false, "fstype": null, "label": null,
+       "mountpoints": [null], "size": "119.1G", "tran": null, "children": [
+         {"path": "/dev/mmcblk0p1", "rm": false, "hotplug": false, "fstype": "exfat", "label": "SD_Card",
+          "mountpoints": [null], "size": "119.1G", "tran": null}]}
+    ]}"""
+    parts = {p["device"]: p for p in lsblk_partitions(lsblk)}
+    assert set(parts) == {"/dev/sdb1", "/dev/sdc1", "/dev/mmcblk0p1"}      # not the EFI partition
+    assert parts["/dev/sdb1"]["mounts"] == ["/media/car/SD_Card"]
+    assert parts["/dev/sdc1"]["mounts"] == [] and parts["/dev/mmcblk0p1"]["mounts"] == []
+    # older lsblk (MOUNTPOINT, no PATH)
+    old = """{"blockdevices": [{"name": "sdb", "rm": true, "hotplug": true, "fstype": null, "tran": "usb",
+      "mountpoint": null, "children": [{"name": "sdb1", "rm": true, "hotplug": true, "fstype": "exfat",
+      "label": "SD_Card", "mountpoint": "/media/car/SD_Card", "size": "238G", "tran": null}]}]}"""
+    assert [p["mounts"] for p in lsblk_partitions(old)] == [["/media/car/SD_Card"]]

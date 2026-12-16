@@ -15,6 +15,8 @@ cards are swapped, the serial never changes.
 Usage:
     python3 osmo_sync_report.py SOURCE [-o report.json] [--organize [--apply]] [--trim [--ffmpeg PATH]]
     python3 osmo_sync_report.py SOURCE [-o report.json] --undo
+    python3 osmo_sync_report.py --scan
+    python3 osmo_sync_report.py --import TARGET [CARD ...] [--trim [--ffmpeg PATH]]
 
 SOURCE: a folder with all MP4 files (flat), or with one sub-folder per camera
 (any names, any depth). LRF proxy files are ignored.
@@ -30,10 +32,18 @@ timeline: session frame 0 = the same moment in all cameras; file frame = session
 frame - first_session_frame) and Snn_gps.csv (one row per second: the GPS/RTK
 values osmo-ctl pushed, read out of the videos).
 
---trim also cuts, per camera, one video from session frame 0 to the end of the
-common range into <session folder>/synced/ (split files joined; no re-encoding,
-frame exact through an MP4 edit list; needs ffmpeg) and points Snn_sync.json at
-them. The trimmed videos carry no DJI metadata: use Snn_gps.csv.
+--trim also cuts, per camera, the session range (session frame 0 to the end of
+the common range) into <session folder>/synced/, one video per camera file (a
+split recording stays split; no re-encoding, frame exact through an MP4 edit
+list; needs ffmpeg) and points Snn_sync.json at them. The trimmed videos carry
+no DJI metadata: use Snn_gps.csv.
+
+--scan lists the mounted SD cards (drives with MP4 files under DCIM) with their
+camera serials. --import TARGET copies the cards' new files (never changing the
+cards) and places them in TARGET/<YYYYMMDD>/Snn_<start>/ with the session files.
+Cards may come in over several imports: the date folders they join are analysed
+again, existing session folders keep their name and number, and a camera serial
+not seen before in TARGET is reported.
 
 Requirements: Python 3.11+ (3.12 recommended), standard library only (no pip).
 
@@ -45,6 +55,7 @@ BLE delivery delay of the push (tens of ms) and is only as good as the PC clock.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import json
 import os
@@ -68,8 +79,8 @@ MIN_EVENTS = 5
 # pushed hour - 9, i.e. stored time = UTC - 1 h. Change with --stored-utc-offset.
 DEFAULT_STORED_UTC_OFFSET_H = -1.0
 ABS_SPREAD_WARN_MS = 50.0  # absolute fit worse than this: the recording PC clock was stepped
-SESSION_GAP_S = 3.0
-SYNCED_DIR = "synced"       # <session folder>/synced/: trimmed videos (--trim)       # files closer than this (in PC time) belong to one session
+SESSION_GAP_S = 3.0         # files closer than this (in PC time) belong to one session
+SYNCED_DIR = "synced"       # <session folder>/synced/: trimmed videos (--trim)
 
 
 # ================================================================== MP4 / djmd
@@ -118,8 +129,8 @@ def _read_moov(f: BinaryIO) -> bytes:
     raise ValueError("MP4 moov box 없음 (MP4가 아니거나 녹화가 정상 종료되지 않음)")
 
 
-def read_meta_track(path: Path) -> tuple[list[bytes], list[float]] | None:
-    """Samples and presentation times (s) of the djmd track."""
+def read_meta_track(path: Path, max_samples: int | None = None) -> tuple[list[bytes], list[float]] | None:
+    """Samples and presentation times (s) of the djmd track (the first max_samples only)."""
     with open(path, "rb") as f:
         moov = _read_moov(f)
         for ts, te in _find(moov, 8, len(moov), ["trak"]):
@@ -159,7 +170,11 @@ def read_meta_track(path: Path) -> tuple[list[bytes], list[float]] | None:
                     t += delta
             samples: list[bytes] = []
             idx = 0
+            if max_samples is not None:
+                n = min(n, max_samples)
             for chunk, base in enumerate(offsets, start=1):
+                if idx >= n:
+                    break
                 per = [spc for first, spc, _ in stsc if first <= chunk][-1]
                 o = base
                 for _ in range(per):
@@ -230,6 +245,15 @@ class Video:
     # the frame where the latest push arrived (-1: none yet in this file).
     gps: list[tuple[float, float, int] | None] = field(default_factory=list)
     last_push: list[int] = field(default_factory=list)
+
+
+def read_serial(path: Path) -> str | None:
+    """Camera serial from the first metadata sample only (fast, also on an SD card)."""
+    track = read_meta_track(path, max_samples=1)
+    if not track or not track[0]:
+        return None
+    b = _pb_get(track[0][0], 1, 1, 5)
+    return b.decode(errors="replace") if b else None
 
 
 def read_video(path: Path) -> Video:
@@ -437,10 +461,11 @@ def session_dir_name(info: dict) -> str:
     return f"S{info['session']:02d}_{start}"
 
 
-def build_report(src: Path, stored_offset_h: float,
-                 progress=lambda msg: None) -> tuple[dict, list[SessionData]]:
+def build_report(src: Path, stored_offset_h: float, progress=lambda msg: None,
+                 files: list[Path] | None = None) -> tuple[dict, list[SessionData]]:
+    """files: the MP4 files to read (all under src); default: every MP4 under src."""
     skipped, placed = [], []
-    for path in find_videos(src):
+    for path in (files if files is not None else find_videos(src)):
         rel = path.relative_to(src).as_posix() if src.is_dir() else path.name
         try:
             progress(f"읽는 중: {rel}")
@@ -527,8 +552,11 @@ def build_report(src: Path, stored_offset_h: float,
             "common_duration_s": round(duration, 3),
             "reference": ref_serial,
             "pc_clock_warning": clock_warning,
+            "camera_count": len(cams),
+            "serials": [c["serial"] for c in cams],
             "cameras": cams,
         })
+        sessions[-1]["base"] = ""                     # folder the session folder is in (date folder on --import)
         sessions[-1]["folder"] = session_dir_name(sessions[-1])
         data.append(SessionData(sessions[-1], fps, int(duration * fps + 1e-6), common_start, ref_serial,
                                 placed_files))
@@ -600,11 +628,13 @@ def plan_organize(rep: dict, src: Path) -> list[dict]:
             label = _safe(c["serial"])
             for f in c["files"]:
                 core = _core_name(Path(f["file"]).stem, label)
-                add(f["file"], Path(s["folder"]), f"{tag}_{label}_{core}", Path(UNSYNCED_DIR) / LRF_DIR)
+                add(f["file"], Path(s["folder"]), f"{tag}_{label}_{core}",
+                    Path(s.get("base", "")) / UNSYNCED_DIR / LRF_DIR)
     for k in rep["skipped"]:
         label = _safe(k.get("serial") or "unknown")
         stem = Path(k["file"]).stem
-        add(k["file"], Path(UNSYNCED_DIR), stem if stem.startswith(label + "_") else f"{label}_{stem}")
+        add(k["file"], Path(k.get("base", "")) / UNSYNCED_DIR,
+            stem if stem.startswith(label + "_") else f"{label}_{stem}")
     return [m for m in moves if m["from"] != m["to"]]
 
 
@@ -771,30 +801,55 @@ def gps_rows(sd: SessionData) -> list[dict]:
     return rows
 
 
-def write_session_files(src: Path, sd: SessionData, trimmed: dict[str, Path] | None) -> Path:
-    """<session folder>/Snn_sync.json + Snn_gps.csv. trimmed: serial -> synced video made by
-    --trim in this run; without it, synced videos of an earlier --trim are kept if present."""
+Trimmed = dict[str, list[tuple[Path, int, int]]]    # serial -> (video, first_session_frame, frames)
+
+
+def _previous_trim(json_path: Path, sd: SessionData) -> tuple[Trimmed | None, list[Path]]:
+    """The cut videos of an earlier --trim, if they still fit this session: same frame 0 and
+    length (a camera added later can move frame 0) and all files present. Else (None, the
+    stale videos)."""
+    try:
+        old = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, []
+    if not old.get("trimmed"):
+        return None, []
+    folder = json_path.parent
+    try:
+        prev = {c["serial"]: [(folder / f["file"], f["first_session_frame"], f["frames"]) for f in c["files"]]
+                for c in old["cameras"]}
+    except (KeyError, TypeError):
+        return None, []
+    videos = [v for parts in prev.values() for v, _, _ in parts]
+    if (old.get("frame0_pc_utc") == sd.info["common_start_pc_utc"] and old.get("frames") == sd.frames
+            and set(prev) == set(sd.cams) and all(v.exists() for v in videos)):
+        return prev, []
+    return None, [v for v in videos if v.exists()]
+
+
+def write_session_files(src: Path, sd: SessionData, trimmed: Trimmed | None,
+                        progress=lambda m: None) -> Path:
+    """<session folder>/Snn_sync.json + Snn_gps.csv. trimmed: the cut videos made by --trim
+    in this run; without it, those of an earlier --trim are kept while they still fit."""
     info = sd.info
     tag = f"S{info['session']:02d}"
     folder = src / info["folder"]
-    folder.mkdir(exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     json_path, csv_path = folder / f"{tag}_sync.json", folder / f"{tag}_gps.csv"
+
+    if trimmed is None:
+        trimmed, stale = _previous_trim(json_path, sd)
+        for v in stale:                        # cut for a different frame 0: would mislead
+            v.unlink()
+        if stale:
+            progress(f"{info['folder']}: 세션 시작이 바뀌어 이전 --trim 영상 {len(stale)}개를 지웠습니다 "
+                     "(필요하면 --trim 다시 실행)")
 
     rows = gps_rows(sd)
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(GPS_COLUMNS))
         w.writeheader()
         w.writerows(rows)
-
-    if trimmed is None:                      # keep an earlier --trim if its videos still exist
-        try:
-            old = json.loads(json_path.read_text(encoding="utf-8"))
-            if old.get("trimmed"):
-                prev = {c["serial"]: folder / c["files"][0]["file"] for c in old["cameras"]}
-                if set(prev) == set(sd.cams) and all(p.exists() for p in prev.values()):
-                    trimmed = prev
-        except (OSError, ValueError, KeyError, IndexError):
-            pass
 
     cams = []
     for serial in sorted(sd.cams):
@@ -807,8 +862,13 @@ def write_session_files(src: Path, sd: SessionData, trimmed: dict[str, Path] | N
             originals.append(f)
         cam = {"serial": serial, "model": sd.cams[serial][0][0].video.model}
         if trimmed:
-            cam["files"] = [{"file": _rel(trimmed[serial], folder), "first_session_frame": 0, "skip_frames": 0,
-                             "frames": sd.frames}]
+            cam["files"] = []
+            for i, (v, first, frames) in enumerate(trimmed[serial]):
+                f = {"file": _rel(v, folder), "first_session_frame": first}
+                if i == 0:
+                    f["skip_frames"] = 0
+                f["frames"] = frames
+                cam["files"].append(f)
             cam["original_files"] = originals
         else:
             cam["files"] = originals
@@ -826,6 +886,8 @@ def write_session_files(src: Path, sd: SessionData, trimmed: dict[str, Path] | N
         "frame0_pc_local": info["common_start_pc_local"],
         "pc_clock_warning": info["pc_clock_warning"],
         "reference": sd.reference,
+        "camera_count": len(cams),
+        "serials": [c["serial"] for c in cams],
         "trimmed": bool(trimmed),
         "how_to_use": [
             "Session frame 0 is the same moment in every camera (the moment the last camera started).",
@@ -833,8 +895,10 @@ def write_session_files(src: Path, sd: SessionData, trimmed: dict[str, Path] | N
             "after that, frame k of every camera shows the same moment.",
             "Frame in a video file = session frame - first_session_frame of that file "
             "(works for every file, also the later parts of a split recording).",
-            "trimmed = true: files are the cut videos (they start at session frame 0 and are all "
-            f"{sd.frames} frames long); the camera files they were cut from are in original_files.",
+            "trimmed = true: files are the cut videos. The first one of each camera starts at session frame 0, "
+            f"the last one ends at session frame {sd.frames}. A recording the camera split (16 GiB) stays split, "
+            "one cut video per part with its own first_session_frame, so counting frames stays exact also where "
+            "a camera dropped frames at the split. The camera files they were cut from are in original_files.",
             f"GPS: {csv_path.name}, one row per second from session frame 0. The cameras store in every "
             "frame the GPS/RTK values osmo-ctl sent them while recording; this file is that data, "
             "read out of the videos (the same for every camera). Trimmed videos no longer carry it.",
@@ -856,69 +920,60 @@ def find_ffmpeg(given: str | None) -> str:
     return exe
 
 
-def concat_list(files: list[tuple[Placed, int, dict]], src: Path, fps: float, start: float) -> str:
-    """ffmpeg concat list of one camera's split parts (sorted by first_session_frame), cut to
-    start at file time `start` of the first part.
-
-    The cut is an inpoint, not -ss: the concat demuxer seeks to the key frame after the
-    target (it skipped up to a GOP in tests); with an inpoint and -copyts the frames from
-    the key frame before get negative times and the MP4 edit list hides them. Every part
-    but the last gets the duration up to the next part's first frame, so the next part
-    starts at its own session time: a camera can drop a few frames at a split (one camera
-    lost 3), and simply joining the parts would shift everything after the split by that
-    much. Missing frames become a gap in the timestamps (players hold the last frame).
-    A part that overlaps the next one also gets an outpoint there."""
+def trim_plan(parts: list[tuple[int, int]], session_frames: int) -> list[tuple[int, int, int, int]]:
+    """parts: (first_session_frame, frames) of one camera's files, in order. -> for every part
+    with frames inside the session: (part index, frames to skip at its start, frames to keep,
+    first_session_frame of the cut). A part that overlaps the next one ends where it starts."""
     out = []
-    for i, (_, first, e) in enumerate(files):
-        out.append("file '" + str((src / e["file"]).resolve()).replace("'", r"'\''") + "'\n")
-        skip = start if i == 0 else 0.0
-        if skip > 0:
-            out.append(f"inpoint {skip:.6f}\n")
-        if i + 1 < len(files):
-            end = (files[i + 1][1] - first) / fps         # file time of the next part's first frame
-            out.append(f"duration {end - skip:.6f}\n")   # counted from the inpoint
-            if files[i + 1][1] - first < e["frames"]:
-                out.append(f"outpoint {end - 0.5 / fps:.6f}\n")  # half a frame early: exclusive
-    return "".join(out)
+    for i, (first, frames) in enumerate(parts):
+        lo = max(first, 0)
+        hi = min(first + frames, session_frames)
+        if i + 1 < len(parts):
+            hi = min(hi, parts[i + 1][0])
+        if hi > lo:
+            out.append((i, lo - first, hi - lo, lo))
+    return out
 
 
-def trim_session(src: Path, sd: SessionData, ffmpeg: str, progress=lambda m: None) -> dict[str, Path]:
-    """One video per camera from session frame 0 to the end of the common range: the
-    camera's files joined (split recordings) and cut without re-encoding. The cut lands
-    between key frames (one per second), so ffmpeg keeps the frames from the key frame
-    before and writes an MP4 edit list that starts playback at the exact frame."""
+def trim_session(src: Path, sd: SessionData, ffmpeg: str, progress=lambda m: None) -> Trimmed:
+    """Per camera, the session range (session frame 0 to the end of the common range) cut
+    out of its files without re-encoding, one video per file: a split recording stays split.
+    Joining the parts would put a camera that dropped frames at a split (one lost 3) off by
+    that many frames for every tool that counts frames. The cut lands between key frames
+    (one per second): ffmpeg keeps the frames from the key frame before and writes an MP4
+    edit list that starts playback at the exact frame (checked by frame hashes)."""
     folder = src / sd.info["folder"] / SYNCED_DIR
     folder.mkdir(parents=True, exist_ok=True)
     tag = f"S{sd.info['session']:02d}"
-    out: dict[str, Path] = {}
+    out: Trimmed = {}
     for serial in sorted(sd.cams):
         files = sorted(sd.cams[serial], key=lambda x: x[1])
-        # ffmpeg keeps the frames whose time is >= start and < start + dur: start just
-        # before the first session frame, end just before the frame after the last one.
-        start = max(0.0, -files[0][1] / sd.fps - 0.0005)
-        dur = sd.frames / sd.fps - 0.001
-        dst = folder / f"{tag}_{_safe(serial)}.MP4"
-        tmp = dst.with_name(dst.stem + ".part.mp4")
-        cmd = [ffmpeg, "-v", "error", "-y"]
-        lst = None
-        if len(files) > 1:
-            lst = folder / f".{tag}_{_safe(serial)}_concat.txt"
-            lst.write_text(concat_list(files, src, sd.fps, start), encoding="utf-8")
-            cmd += ["-f", "concat", "-safe", "0", "-i", str(lst), "-copyts"]
-        else:
-            cmd += ["-ss", f"{start:.6f}", "-i", str(src / files[0][2]["file"])]
-        cmd += ["-t", f"{dur:.6f}", "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(tmp)]
-        progress(f"자르는 중: {dst.relative_to(src).as_posix()}")
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            if r.returncode != 0:
-                raise RuntimeError(f"ffmpeg 실패 ({dst.name}): {r.stderr.strip()[-500:]}")
-            os.replace(tmp, dst)
-        finally:
-            if lst:
-                lst.unlink(missing_ok=True)
-            tmp.unlink(missing_ok=True)
-        out[serial] = dst
+        plan = trim_plan([(first, p.video.frames) for p, first, _ in files], sd.frames)
+        made = []
+        for k, (i, skip, count, first) in enumerate(plan, 1):
+            name = f"{tag}_{_safe(serial)}" + (f"_p{k}" if len(plan) > 1 else "") + ".MP4"
+            dst = folder / name
+            tmp = dst.with_name(dst.stem + ".part.mp4")
+            # ffmpeg keeps the frames whose time is >= start and < start + dur: start just
+            # before the first frame to keep, end just before the frame after the last one.
+            start = max(0.0, skip / sd.fps - 0.0005)
+            dur = count / sd.fps - 0.001
+            cmd = [ffmpeg, "-v", "error", "-y", "-ss", f"{start:.6f}", "-i", str(src / files[i][2]["file"]),
+                   "-t", f"{dur:.6f}", "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", str(tmp)]
+            progress(f"자르는 중: {dst.relative_to(src).as_posix()}")
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                if r.returncode != 0:
+                    raise RuntimeError(f"ffmpeg 실패 ({dst.name}): {r.stderr.strip()[-500:]}")
+                os.replace(tmp, dst)
+            finally:
+                tmp.unlink(missing_ok=True)
+            made.append((dst, first, count))
+        keep = {d for d, _, _ in made}
+        for old in folder.glob(f"{tag}_{_safe(serial)}*.MP4"):   # a part layout of an earlier run
+            if old not in keep:
+                old.unlink()
+        out[serial] = made
     return out
 
 
@@ -936,11 +991,432 @@ def _update_session_json(json_path: Path, src: Path, mapping: dict[str, str]) ->
     json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+# ================================================================== SD cards: --scan / --import
+INCOMING_DIR = "_incoming"        # TARGET/_incoming/<serial>/: copied from the cards, not placed yet
+CAMERAS_FILE = "cameras.json"     # TARGET/cameras.json: every camera serial seen so far
+IMPORT_LOG = "import_log.jsonl"   # TARGET/import_log.jsonl: one line per imported card file
+_DJI_TIME = re.compile(r"DJI_(\d{8})(\d{6})_")
+
+
+@dataclass
+class Card:
+    root: Path
+    label: str = ""
+    total: int = 0
+    used: int = 0
+    videos: list[Path] = field(default_factory=list)
+    serial_of: dict[Path, str | None] = field(default_factory=dict)
+
+    @property
+    def serials(self) -> list[str]:
+        return sorted({s or "?" for s in self.serial_of.values()})
+
+
+def _recorded(p: Path) -> str | None:
+    """Recording time from the DJI file name (camera clock): 'YYYY-MM-DD HH:MM'."""
+    m = _DJI_TIME.match(p.name)
+    if not m:
+        return None
+    d, t = m.groups()
+    return f"{d[:4]}-{d[4:6]}-{d[6:]} {t[:2]}:{t[2:4]}"
+
+
+def _date_folder(p: Path) -> str | None:
+    m = _DJI_TIME.match(p.name)
+    return m.group(1) if m else None
+
+
+def lsblk_partitions(lsblk_json: str) -> list[dict]:
+    """Linux: SD-card-like file systems from `lsblk -J`: on a removable / USB / MMC device,
+    exFAT or FAT (what cameras format) or NTFS. -> {device, label, size, mounts}."""
+    out = []
+
+    def walk(devs, removable_parent):
+        for d in devs:
+            removable = bool(removable_parent or d.get("rm") or d.get("hotplug") or d.get("tran") in ("usb", "mmc")
+                             or str(d.get("path") or d.get("name") or "").startswith(("/dev/mmcblk", "mmcblk")))
+            mounts = d.get("mountpoints")
+            if mounts is None:
+                mounts = [d.get("mountpoint")]
+            if removable and (d.get("fstype") or "").lower() in ("exfat", "vfat", "ntfs"):
+                out.append({"device": d.get("path") or d.get("name"), "label": d.get("label") or "",
+                            "size": d.get("size") or "", "mounts": [m for m in mounts if m]})
+            walk(d.get("children") or [], removable)
+
+    walk(json.loads(lsblk_json).get("blockdevices", []), False)
+    return out
+
+
+def _linux_partitions() -> list[dict]:
+    if os.name == "nt" or not shutil.which("lsblk"):
+        return []
+    for cols in ("PATH,RM,HOTPLUG,FSTYPE,LABEL,MOUNTPOINTS,SIZE,TRAN",     # util-linux >= 2.37
+                 "PATH,RM,HOTPLUG,FSTYPE,LABEL,MOUNTPOINT,SIZE,TRAN"):
+        try:
+            r = subprocess.run(["lsblk", "-J", "-o", cols], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0:
+                return lsblk_partitions(r.stdout)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+    return []
+
+
+def unmounted_cards() -> list[dict]:
+    """Linux: SD cards in a reader that are not mounted (no desktop session to automount
+    them, e.g. a CAR-PC used over ssh)."""
+    return [p for p in _linux_partitions() if not p["mounts"]]
+
+
+def mount_cards(parts: list[dict]) -> list[str]:
+    """Mount read-only through udisks (no sudo in a local session; over ssh polkit may refuse)."""
+    msgs = []
+    for p in parts:
+        cmd = ["udisksctl", "mount", "-b", p["device"], "-o", "ro", "--no-user-interaction"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            msgs.append((r.stdout or r.stderr).strip() or f"{p['device']}: udisksctl 종료 코드 {r.returncode}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            msgs.append(f"{p['device']}: 마운트 실패 ({e}). 수동: sudo mkdir -p /mnt/sd && "
+                        f"sudo mount -o ro {p['device']} /mnt/sd")
+    return msgs
+
+
+def card_hint() -> str | None:
+    """Why no card was found, for the cases we can tell."""
+    parts = unmounted_cards()
+    if parts:
+        devs = ", ".join(f"{p['device']} ({p['label'] or '-'} {p['size']})" for p in parts)
+        return (f"마운트되지 않은 SD 카드: {devs}\n  → --mount 를 붙여 다시 실행 (읽기 전용 마운트), "
+                f"또는: udisksctl mount -b {parts[0]['device']} -o ro")
+    try:
+        wsl = "microsoft" in Path("/proc/version").read_text().lower()
+    except OSError:
+        wsl = False
+    if wsl:
+        return ("WSL에서는 부팅 후 꽂은 SD 카드가 보이지 않습니다. Windows용 Python으로 실행하세요 "
+                "(또는: sudo mkdir -p /mnt/e && sudo mount -t drvfs E: /mnt/e 후 경로 지정).")
+    return None
+
+
+def _card_roots() -> list[tuple[Path, str]]:
+    """Mounted drives that may be a camera's SD card: (root, volume label)."""
+    roots: list[tuple[Path, str]] = []
+    if os.name == "nt":
+        import ctypes
+        import string
+        k32 = ctypes.windll.kernel32
+        k32.SetErrorMode(1)                    # no "insert a disk" dialog for an empty reader slot
+        for letter in string.ascii_uppercase:
+            root = f"{letter}:\\"
+            if k32.GetDriveTypeW(root) not in (2, 3):   # removable, fixed (some readers report fixed)
+                continue
+            buf = ctypes.create_unicode_buffer(261)
+            if not k32.GetVolumeInformationW(root, buf, 261, None, None, None, None, 0):
+                continue                       # no card in the slot
+            roots.append((Path(root), buf.value))
+    else:
+        # Mount points of SD-card-like partitions (any place, with the real volume label),
+        # then the usual automount folders (Ubuntu: /media/<user>/<label>, macOS: /Volumes).
+        seen = set()
+        for p in _linux_partitions():
+            for m in p["mounts"]:
+                if m not in seen:
+                    seen.add(m)
+                    roots.append((Path(m), p["label"] or Path(m).name))
+        for pattern in ("media/*/*", "media/*", "run/media/*/*", "mnt/*", "Volumes/*"):
+            for r in sorted(Path("/").glob(pattern)):
+                if str(r) not in seen and r.name not in ("wsl", "wslg") and r.is_dir():
+                    seen.add(str(r))
+                    roots.append((r, r.name))
+    return roots
+
+
+def load_card(root: Path, label: str = "") -> Card:
+    card = Card(root, label or root.name)
+    dcim = root / "DCIM"
+    if dcim.is_dir():
+        card.videos = sorted(p for p in dcim.rglob("*") if p.is_file() and p.suffix.lower() == ".mp4"
+                             and not p.name.startswith("._"))
+    try:
+        u = shutil.disk_usage(root)
+        card.total, card.used = u.total, u.used
+    except OSError:
+        pass
+    for v in card.videos:
+        try:
+            card.serial_of[v] = read_serial(v)
+        except (OSError, ValueError, struct.error):
+            card.serial_of[v] = None
+    return card
+
+
+def cards_at(paths: list[Path]) -> list[Card]:
+    """Cards given on the command line: card roots (E:\\, /media/user/SD_Card), or a folder
+    whose sub-folders are cards (/media/user: every card mounted there)."""
+    labels = {str(r).rstrip("\\/").lower(): l for r, l in _card_roots()}
+    roots = []
+    for p in (x.expanduser().resolve() for x in paths):
+        if (p / "DCIM").is_dir() or not p.is_dir():
+            roots.append(p)
+        else:
+            roots += sorted(c for c in p.iterdir() if c.is_dir() and (c / "DCIM").is_dir())
+    return [load_card(p, labels.get(str(p).rstrip("\\/").lower(), "")) for p in roots]
+
+
+def find_cards() -> list[Card]:
+    """Mounted drives with a DCIM folder holding MP4 files (an action camera's SD card)."""
+    cards = []
+    for root, label in _card_roots():
+        try:
+            if not (root / "DCIM").is_dir():
+                continue
+        except OSError:
+            continue
+        card = load_card(root, label)
+        if card.videos:
+            cards.append(card)
+    return cards
+
+
+def _import_key(serial: str | None, p: Path) -> str:
+    return f"{serial or '?'}|{p.name}|{p.stat().st_size}"
+
+
+def _imported_keys(target: Path) -> set[str]:
+    keys = set()
+    try:
+        for line in (target / IMPORT_LOG).read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                keys.add(json.loads(line)["key"])
+    except (OSError, ValueError, KeyError):
+        pass
+    return keys
+
+
+def card_summary(cards: list[Card], target: Path | None = None) -> str:
+    done = _imported_keys(target) if target else set()
+    lines = []
+    for c in cards:
+        times = sorted(t for t in map(_recorded, c.videos) if t)
+        span = f"{times[0]} ~ {times[-1]}" if times else "-"
+        new = sum(_import_key(c.serial_of.get(v), v) not in done for v in c.videos)
+        extra = f"  새 파일 {new}개" if target else ""
+        lines.append(f"  {str(c.root):<12} {c.label:<12} {c.total / 1e9:6.0f} GB (사용 {c.used / 1e9:.1f} GB)  "
+                     f"{', '.join(c.serials):<16} MP4 {len(c.videos)}개  {span}{extra}")
+    return "\n".join(lines)
+
+
+def _copy(a: Path, b: Path) -> None:
+    """Copy through a temporary name, check the size, keep the time stamps."""
+    b.parent.mkdir(parents=True, exist_ok=True)
+    tmp = b.with_name(b.name + ".part")
+    try:
+        shutil.copyfile(a, tmp)
+        shutil.copystat(a, tmp)
+        if tmp.stat().st_size != a.stat().st_size:
+            raise OSError(f"복사 크기가 다름: {a}")
+        os.replace(tmp, b)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def copy_card(card: Card, target: Path, done: set[str], progress) -> list[dict]:
+    """Copy the card's new MP4 files (+ LRF) to TARGET/_incoming/<serial>/. Never changes the
+    card. A file already copied (import log) is skipped; one already staged is kept."""
+    out = []
+    t0, nbytes = datetime.now().timestamp(), 0
+    for v in card.videos:
+        serial = card.serial_of.get(v)
+        key = _import_key(serial, v)
+        if key in done:
+            continue
+        dest = target / INCOMING_DIR / _safe(serial or "unknown") / v.name
+        for f in [v, *_sidecars(v)]:
+            if f.suffix.lower() not in (".mp4", ".lrf"):
+                continue
+            d = dest.with_name(f.name)
+            if d.exists() and d.stat().st_size == f.stat().st_size:
+                continue                       # staged by an interrupted run
+            progress(f"복사 중: {f}  ->  {d.relative_to(target).as_posix()}")
+            _copy(f, d)
+            nbytes += f.stat().st_size
+        out.append({"key": key, "card": str(v), "staged": dest.relative_to(target).as_posix()})
+    dt = max(datetime.now().timestamp() - t0, 1e-3)
+    if nbytes:
+        progress(f"{card.root}: {nbytes / 1e9:.1f} GB, {dt:.0f}s ({nbytes / 1e6 / dt:.0f} MB/s)")
+    return out
+
+
+def assign_import_folders(rep: dict, target: Path) -> set[int]:
+    """Date folders on --import: TARGET/<YYYYMMDD>/Snn_<start>/. A session with files already
+    in a session folder keeps that folder (name and number), so importing another card later
+    adds its camera to the session instead of renaming it. New sessions get the next free
+    number of their date folder (the date of the session's common start, PC time).
+    Returns the indexes (in rep['sessions']) of sessions that existed before."""
+    def home(rel: str) -> tuple[str, str] | None:
+        parts = Path(rel).parts
+        if len(parts) >= 3 and re.fullmatch(r"\d{8}", parts[0]) and re.match(r"S\d+_", parts[1]):
+            return parts[0], parts[1]
+        return None
+
+    taken: dict[str, set[int]] = {}
+    for d in target.iterdir():
+        if d.is_dir() and re.fullmatch(r"\d{8}", d.name):
+            taken[d.name] = {int(m.group(1)) for x in d.iterdir() if (m := re.match(r"S(\d+)_", x.name))}
+    existing, claimed = set(), set()
+    for i, s in enumerate(rep["sessions"]):
+        homes = [h for c in s["cameras"] for f in c["files"] if (h := home(f["file"]))]
+        if homes:
+            h = max(set(homes), key=homes.count)
+            if h not in claimed:
+                claimed.add(h)
+                existing.add(i)
+                s["base"], s["session"], s["folder"] = h[0], int(h[1][1:].split("_")[0]), f"{h[0]}/{h[1]}"
+    for i, s in sorted(enumerate(rep["sessions"]), key=lambda x: x[1]["common_start_pc_utc"]):
+        if i in existing:
+            continue
+        day = datetime.fromisoformat(s["common_start_pc_local"]).strftime("%Y%m%d")
+        nums = taken.setdefault(day, set())
+        s["session"] = max(nums, default=0) + 1
+        nums.add(s["session"])
+        s["base"] = day
+        s["folder"] = f"{day}/{session_dir_name(s)}"
+    for k in rep["skipped"]:
+        parts = Path(k["file"]).parts
+        k["base"] = (parts[0] if re.fullmatch(r"\d{8}", parts[0]) else
+                     _date_folder(Path(k["file"])) or datetime.now().strftime("%Y%m%d"))
+    return existing
+
+
+def _drop_empty_sessions(target: Path, days: set[str]) -> None:
+    """Session folders left without videos (their files joined another session): remove the
+    stale session files, then the folder if it is empty."""
+    for day in days:
+        d = target / day
+        if not d.is_dir():
+            continue
+        for f in d.iterdir():
+            if f.is_dir() and re.match(r"S\d+_", f.name) and not any(f.glob("*.MP4")) and not any(f.glob("*.mp4")):
+                for x in list(f.glob("S*_sync.json")) + list(f.glob("S*_gps.csv")):
+                    x.unlink()
+                _remove_empty_dirs({f / SYNCED_DIR, f}, target)
+
+
+def update_cameras(target: Path, rep: dict, existing: set[int]) -> list[str]:
+    """Record every serial in TARGET/cameras.json; report the ones not seen before and the
+    sessions they are in."""
+    path = target / CAMERAS_FILE
+    try:
+        known = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        known = {}
+    notes = []
+    models = {c["serial"]: c["model"] for s in rep["sessions"] for c in s["cameras"]}
+    first_time = not known
+    for serial in rep["serials"]:
+        if serial in known:
+            continue
+        known[serial] = {"model": models.get(serial), "first_seen": datetime.now().astimezone().isoformat(timespec="seconds")}
+        if first_time:
+            continue
+        where = []
+        for i, s in enumerate(rep["sessions"]):
+            if serial in s["serials"]:
+                where.append(f"{s['folder']} ({s['camera_count'] - 1}→{s['camera_count']}대, 기존 세션)" if i in existing
+                             else f"{s['folder']} ({s['camera_count']}대, 새 세션)")
+        notes.append(f"새 카메라 {serial} ({models.get(serial) or '?'}): " + (", ".join(where) or "동기화된 세션 없음"))
+    if first_time and known:
+        notes.append(f"카메라 {len(known)}대 등록: " + ", ".join(sorted(known)))
+    path.write_text(json.dumps(known, ensure_ascii=False, indent=2), encoding="utf-8")
+    return notes
+
+
+def run_import(args, progress) -> int:
+    target = args.import_to.expanduser().resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    cards = cards_at(args.source) if args.source else find_cards()
+    cards = [c for c in cards if c.videos]
+    done = _imported_keys(target)
+    if cards:
+        print("SD 카드:")
+        print(card_summary(cards, target))
+    else:
+        print("가져올 SD 카드가 없습니다 (DCIM 폴더에 MP4가 있는 드라이브).")
+        if not args.source and (hint := card_hint()):
+            print(hint)
+    ffmpeg = find_ffmpeg(args.ffmpeg) if args.trim else None
+
+    # 1. copy, one thread per card (cards in different readers copy at the same time)
+    copied: list[dict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(cards))) as ex:
+        for r in ex.map(lambda c: copy_card(c, target, done, progress), cards):
+            copied += r
+    incoming = find_videos(target / INCOMING_DIR) if (target / INCOMING_DIR).is_dir() else []
+    if not incoming:
+        print("새로 가져올 파일이 없습니다 (이미 가져온 파일은 건너뜀: " + IMPORT_LOG + ").")
+        return 0
+
+    # 2. analyse the new files together with the date folders they may join
+    days = {d for p in incoming if (d := _date_folder(p))}
+    files = list(incoming)
+    for day in sorted(days):
+        if (target / day).is_dir():
+            files += find_videos(target / day)
+    rep, data = build_report(target, args.stored_utc_offset, progress, files=files)
+    existing = assign_import_folders(rep, target)
+
+    # 3. place: rename inside TARGET (same drive, no second copy)
+    moves = plan_organize(rep, target)
+    errors = check_moves(moves, target)
+    if errors:
+        print("정리 중단 (복사한 파일은 " + INCOMING_DIR + "/ 에 그대로 있음):\n  " + "\n  ".join(errors), file=sys.stderr)
+        return 2
+    apply_moves(moves, target)
+    mapping = {m["from"]: m["to"] for m in moves}
+    for e in _entries(rep):
+        e["file"] = mapping.get(e["file"], e["file"])
+    days = {s["base"] for s in rep["sessions"]} | {k["base"] for k in rep["skipped"]}
+    _drop_empty_sessions(target, days)
+    with open(target / IMPORT_LOG, "a", encoding="utf-8") as log:
+        for c in copied:
+            c["file"] = mapping.get(c["staged"], c["staged"])
+            c["imported_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+            log.write(json.dumps(c, ensure_ascii=False) + "\n")
+
+    # 4. session files (+ cut videos), one report per date folder
+    files_of: dict[str, list[str]] = {}
+    for sd in data:
+        trimmed = trim_session(target, sd, ffmpeg, progress) if ffmpeg else None
+        j = write_session_files(target, sd, trimmed, progress)
+        sd.info["sync_json"] = j.relative_to(target).as_posix()
+        files_of.setdefault(sd.info["base"], []).append(sd.info["sync_json"])
+    for day in sorted(days):
+        sub = dict(rep, sessions=[s for s in rep["sessions"] if s["base"] == day],
+                   skipped=[k for k in rep["skipped"] if k["base"] == day], session_files=files_of.get(day, []))
+        sub["serials"] = sorted({x for s in sub["sessions"] for x in s["serials"]} |
+                                {k["serial"] for k in sub["skipped"] if k.get("serial")})
+        (target / day).mkdir(exist_ok=True)
+        (target / day / "sync_report.json").write_text(json.dumps(sub, ensure_ascii=False, indent=2), encoding="utf-8")
+    notes = update_cameras(target, rep, existing)
+
+    if not args.quiet:
+        print(summary(rep))
+        print(f"\n가져옴: MP4 {len(copied)}개 -> {target}")
+        for s in rep["sessions"]:
+            print(f"  {s['folder']}  카메라 {s['camera_count']}대  {', '.join(s['serials'])}")
+        for k in rep["skipped"]:
+            print(f"  {mapping.get(k['file'], k['file'])}  (시각 데이터 없음)")
+    for n in notes:
+        print("※ " + n)
+    print("SD 카드의 원본은 그대로 두었습니다 (복사만 함).")
+    return 0
+
+
 def summary(rep: dict) -> str:
     lines = []
     for s in rep["sessions"]:
-        lines.append(f"\n세션 {s['session']}: 공통 시작 {s['common_start_pc_local']}  "
-                     f"공통 길이 {s['common_duration_s']:.1f}s  기준 {s['reference']}")
+        lines.append(f"\n세션 {s['folder']}: 공통 시작 {s['common_start_pc_local']}  "
+                     f"공통 길이 {s['common_duration_s']:.1f}s  카메라 {s['camera_count']}대  기준 {s['reference']}")
         for c in s["cameras"]:
             f = c["files"][0]
             lines.append(f"  {c['serial']:<16} 시작 {c['start_offset_ms']:+8.1f} ms  "
@@ -955,7 +1431,8 @@ def summary(rep: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Osmo 녹화 파일 동기화 리포트 (osmo-ctl 시각 송신 기반, 앱 로그 불필요)")
-    ap.add_argument("source", type=Path, help="MP4 폴더 (평면 또는 카메라별 하위 폴더)")
+    ap.add_argument("source", type=Path, nargs="*",
+                    help="MP4 폴더 (평면 또는 카메라별 하위 폴더). --import 에서는 SD 카드 경로 (생략하면 자동으로 찾음)")
     ap.add_argument("-o", "--output", type=Path, help="JSON 리포트 경로 (기본: SOURCE/sync_report.json)")
     ap.add_argument("--stored-utc-offset", type=float, default=DEFAULT_STORED_UTC_OFFSET_H, metavar="HOURS",
                     help="카메라에 저장된 시각 - UTC (기본 -1: osmo-ctl 송신 규칙)")
@@ -968,11 +1445,35 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--trim", action="store_true",
                     help="세션마다 카메라별로 맞춘 영상을 <세션 폴더>/synced/ 에 만듦 (ffmpeg 필요, 재인코딩 없음)")
     ap.add_argument("--ffmpeg", metavar="PATH", help="ffmpeg 실행 파일 (기본: PATH에서 찾음)")
+    ap.add_argument("--scan", action="store_true", help="연결된 SD 카드(DCIM 폴더에 MP4가 있는 드라이브) 목록")
+    ap.add_argument("--mount", action="store_true",
+                    help="Linux: 마운트되지 않은 SD 카드를 읽기 전용으로 마운트한 뒤 --scan/--import (udisksctl)")
+    ap.add_argument("--import", dest="import_to", type=Path, metavar="TARGET",
+                    help="SD 카드의 영상을 TARGET/<날짜>/S<nn>_<시작시각>/ 로 복사·정리 (카드는 건드리지 않음)")
     args = ap.parse_args(argv)
     if args.apply and not args.organize:
         ap.error("--apply는 --organize와 함께 사용합니다")
+    progress = (lambda m: None) if args.quiet else (lambda m: print(m, file=sys.stderr))
+    if args.mount:
+        parts = unmounted_cards()
+        for m in mount_cards(parts) if parts else ["마운트할 SD 카드가 없습니다 (모두 마운트됨 또는 카드 없음)."]:
+            print(m)
+    if args.import_to:
+        try:
+            return run_import(args, progress)
+        except FileNotFoundError as e:
+            print(e, file=sys.stderr)
+            return 2
+    if args.scan:
+        cards = cards_at(args.source) if args.source else find_cards()
+        print(card_summary(cards) if cards else "SD 카드가 없습니다 (DCIM 폴더에 MP4가 있는 드라이브).")
+        if not args.source and (hint := card_hint()):
+            print(hint)
+        return 0 if cards else 1
+    if len(args.source) != 1:
+        ap.error("SOURCE 폴더 하나를 지정하세요 (SD 카드에서 가져오기는 --scan / --import)")
 
-    src = args.source.expanduser().resolve()
+    src = args.source[0].expanduser().resolve()
     if not src.exists():
         print(f"경로가 없습니다: {src}", file=sys.stderr)
         return 2
@@ -989,9 +1490,7 @@ def main(argv: list[str] | None = None) -> int:
         except FileNotFoundError as e:
             print(e, file=sys.stderr)
             return 2
-    progress = (lambda m: None) if args.quiet else (lambda m: print(m, file=sys.stderr))
-    rep, data = build_report(src, args.stored_utc_offset,
-                       progress=progress)
+    rep, data = build_report(src, args.stored_utc_offset, progress=progress)
     if not args.quiet:
         print(summary(rep))
     code = 0 if rep["sessions"] else 1
@@ -1037,7 +1536,7 @@ def main(argv: list[str] | None = None) -> int:
         rep["session_files"] = []
         for sd in data:
             trimmed = trim_session(src, sd, ffmpeg, progress) if ffmpeg else None
-            j = write_session_files(src, sd, trimmed)
+            j = write_session_files(src, sd, trimmed, progress)
             rep["session_files"].append(j.relative_to(src).as_posix())
             sd.info["sync_json"] = rep["session_files"][-1]
         if not args.quiet and data:
