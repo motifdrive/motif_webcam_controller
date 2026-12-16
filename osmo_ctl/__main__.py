@@ -92,12 +92,28 @@ def _load(args):
     return cfg, None
 
 
+def _single_instance(args) -> str | None:
+    """Take the one-per-machine lock (not for --simulate). Returns an error message."""
+    if args.simulate:
+        return None
+    from .instance import AlreadyRunning, acquire
+    try:
+        acquire()
+    except AlreadyRunning as e:
+        return str(e)
+    return None
+
+
 def cmd_app(args) -> None:
     cfg, error = _load(args)
+    if not error:
+        error = _single_instance(args)
     if error:
         # Started from a desktop icon there is no terminal: show the message in a dialog.
+        # From a terminal the printed message is enough (a dialog there may open behind
+        # other windows and leave the shell waiting for it).
         print(error, file=sys.stderr)
-        if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        if not sys.stderr.isatty() and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
             from .gui import show_error
             show_error(error)
         raise SystemExit(1)
@@ -112,6 +128,9 @@ def cmd_serve(args) -> None:
     from .manager import CameraManager
 
     cfg, error = _load(args)
+    if error:
+        raise SystemExit(error)
+    error = _single_instance(args)
     if error:
         raise SystemExit(error)
 

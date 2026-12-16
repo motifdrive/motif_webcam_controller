@@ -615,6 +615,13 @@ class MainWindow(QMainWindow):
                     self.log(f"{e['camera']}: 녹화 {'시작됨' if e['recording'] else '종료됨'}")
                 elif kind == "warning":
                     self.log(f"{e['camera']}: 경고 {e['message']}")
+                elif kind == "session" and e.get("action") == "resume":
+                    self.log(f"이전 녹화 세션 {e['session']['session_id']} 이어받음 "
+                             "(앱 재시작 전부터 녹화 중)")
+                elif kind == "session" and e.get("action") == "stop" \
+                        and (e["session"].get("stop") or {}).get("stopped_while_app_down"):
+                    self.log(f"이전 녹화 세션 {e['session']['session_id']}: "
+                             "앱이 꺼져 있는 동안 녹화가 종료됨 (로그에 기록)")
                 elif kind == "power":
                     if e.get("waking"):
                         self.log(f"{e['camera']}: 깨우는 중")
@@ -705,6 +712,8 @@ def _select_qt_platform() -> None:
 
 def show_error(message: str) -> None:
     from PySide6.QtWidgets import QMessageBox
+    # Qt's modal loop never returns to Python, so Python's Ctrl+C handler would not run.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
     _select_qt_platform()
     app = QApplication.instance() or QApplication(sys.argv)  # noqa: F841 (keep alive)
     QMessageBox.critical(None, "Osmo Action Controller", message)

@@ -130,6 +130,8 @@ function events() {
     const e = JSON.parse(ev.data);
     if (e.type === "state") log(`${e.camera}: ${e.state}${e.error ? " (" + e.error + ")" : ""}`);
     else if (e.type === "recording") log(`${e.camera}: 녹화 ${e.recording ? "시작됨" : "종료됨"}`);
+    else if (e.type === "session" && e.action === "resume") log(`이전 녹화 세션 ${e.session.session_id} 이어받음 (앱 재시작 전부터 녹화 중)`);
+    else if (e.type === "session" && e.action === "stop" && e.session.stop && e.session.stop.stopped_while_app_down) log(`이전 녹화 세션 ${e.session.session_id}: 앱이 꺼져 있는 동안 녹화가 종료됨 (로그에 기록)`);
     else if (e.type === "warning") log(`${e.camera}: 경고 ${e.message}`);
     else if (e.type === "power") log(`${e.camera}: ${e.waking ? "깨우는 중" : e.asleep ? "슬립 진입" : "깨어남"}`);
   };

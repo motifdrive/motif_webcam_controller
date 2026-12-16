@@ -254,3 +254,86 @@ async def test_cli_commands_talk_to_running_app(tmp_path, capsys):
     await task
     with pytest.raises(client.NotRunning):
         await asyncio.to_thread(client.do_status, args())
+
+
+# --------------------------------------------------- app restart during recording
+def _log_actions(m):
+    import json
+    lines = (m.config.log_dir / "sessions.jsonl").read_text().splitlines()
+    return [(e["action"], e.get("session_id")) for e in map(json.loads, lines)]
+
+
+async def test_restart_while_recording_resumes_session(tmp_path):
+    m1 = make_manager(tmp_path, n=3)
+    await m1.connect()
+    s1 = await m1.start_recording()
+    await wait_for(lambda: all(c.is_recording for c in m1.cameras.values()))
+    sid = s1["session_id"]
+    await m1.shutdown()                       # app ends; cameras keep recording
+
+    m2 = make_manager(tmp_path, n=3)          # restarted app, same log folder
+    for cam in m2.cameras.values():
+        cam.transport._set_recording(True)    # the camera is still recording
+    await m2.connect()
+    await wait_for(lambda: m2.session is not None)
+    assert m2.session["session_id"] == sid and m2.session["resumed"]
+
+    # Start while it records keeps the resumed session; stop is logged under its id.
+    assert (await m2.start_recording())["session_id"] == sid
+    s2 = await m2.stop_recording()
+    assert s2["session_id"] == sid and s2["start"] == s1["start"]
+    assert all(s2["stop"]["camera_record_started_at"].values())
+    assert _log_actions(m2) == [("start", sid), ("resume", sid), ("stop", sid)]
+    await m2.shutdown()
+
+
+async def test_restart_after_camera_stop_closes_session(tmp_path):
+    m1 = make_manager(tmp_path, n=3)
+    await m1.connect()
+    sid = (await m1.start_recording())["session_id"]
+    await m1.shutdown()
+
+    m2 = make_manager(tmp_path, n=3)          # cameras were stopped by hand meanwhile
+    await m2.connect()
+    await wait_for(lambda: m2.session is not None)
+    assert m2.session["session_id"] == sid
+    assert m2.session["stop"]["stopped_while_app_down"]
+    assert _log_actions(m2) == [("start", sid), ("stop", sid)]
+    await m2.shutdown()
+
+    m3 = make_manager(tmp_path, n=3)          # closed sessions are not picked up again
+    assert m3._open_session is None
+
+
+async def test_unrelated_recording_is_not_resumed(tmp_path):
+    import json
+    import time
+    old = time.time() - 3600
+    (tmp_path / "sessions.jsonl").write_text(json.dumps({
+        "action": "start", "ts": old, "session_id": "old", "requested_at": old,
+        "cameras": ["sim1"], "start": {"sim1": {"ok": True, "sent_at": old}}, "stop": None}) + "\n")
+    m = make_manager(tmp_path, n=1)
+    m.get("sim1").transport._set_recording(True)   # started on the camera, not by that session
+    await m.connect()
+    await wait_for(lambda: m.get("sim1").is_recording)
+    await asyncio.sleep(0.3)
+    assert m.session is None
+    await m.shutdown()
+
+
+def test_single_instance_lock(tmp_path):
+    import subprocess
+    import sys
+    from osmo_ctl import instance
+    lock = tmp_path / "osmo-ctl.lock"
+    probe = ("import sys, pathlib; from osmo_ctl import instance\n"
+             "try:\n    instance.acquire(pathlib.Path(sys.argv[1]))\n"
+             "except instance.AlreadyRunning as e:\n    print('busy', e.pid); sys.exit(3)\n")
+    instance.acquire(lock)
+    try:
+        r = subprocess.run([sys.executable, "-c", probe, str(lock)], capture_output=True, text=True)
+        assert r.returncode == 3 and r.stdout.split() == ["busy", str(__import__("os").getpid())]
+    finally:
+        instance.release()
+    r = subprocess.run([sys.executable, "-c", probe, str(lock)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr

@@ -17,6 +17,11 @@ from .transport import BleakTransport
 
 log = logging.getLogger(__name__)
 
+# A camera found recording after a restart belongs to the logged open session when its
+# start (PC time - record_time, whole seconds) is this close to the logged send time.
+# Covers BLE latency, second truncation and a WSL clock that was corrected meanwhile.
+RESUME_TOLERANCE_S = 10.0
+
 
 class EventBus:
     def __init__(self) -> None:
@@ -45,12 +50,20 @@ class CameraManager:
         self.cameras: dict[str, OsmoCamera] = {}
         self.connect_lock = asyncio.Lock()
         self.session: dict | None = None        # current / last recording session
+        # Session left open in sessions.jsonl by an app that ended while recording;
+        # resumed or closed once its cameras report in (see _check_open_session).
+        self._open_session: dict | None = None
+        self._open_idle: set[str] = set()       # cameras of it seen not recording
         self._rewake_task: asyncio.Task | None = None
         self._record_lock = asyncio.Lock()       # one start/stop sequence at a time
         self.config.log_dir.mkdir(parents=True, exist_ok=True)
         self.gps = GpsService(config.gps, self, config.log_dir) if config.gps.enabled else None
         for cc in config.cameras:
             self.add_camera(cc)
+        self._open_session = self._load_open_session()
+        if self._open_session:
+            log.info("session %s was still open when the app last ended",
+                     self._open_session.get("session_id"))
 
     # ------------------------------------------------------------- setup
     def add_camera(self, cc: CameraConfig) -> OsmoCamera:
@@ -82,6 +95,74 @@ class CameraManager:
         if kind != "status":
             log.info("[%s] event %s %s", cam.id, kind, data)
         self.events.publish({"type": kind, "camera": cam.id, "ts": time.time(), **data})
+        if self._open_session and kind in ("recording", "status"):
+            self._check_open_session(cam, kind, data)
+
+    # ------------------------------------------------- session after restart
+    def _load_open_session(self) -> dict | None:
+        """The last session in sessions.jsonl if it was started (or resumed) but never stopped."""
+        path = self.config.log_dir / "sessions.jsonl"
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            return None
+        for line in reversed(lines):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue            # torn last line (killed mid-write): look further up
+            if entry.get("action") not in ("start", "resume") or not entry.get("session_id"):
+                return None
+            entry.pop("action", None)
+            entry.pop("ts", None)
+            return entry
+        return None
+
+    def _check_open_session(self, cam: OsmoCamera, kind: str, data: dict) -> None:
+        sess = self._open_session
+        if cam.id not in sess.get("cameras", []):
+            return
+        if kind == "recording" and data.get("recording"):
+            if self.session is None and self._matches_open_session(cam.id, data.get("at")):
+                self._resume_session(cam.id)
+        elif kind == "status" and not cam.is_recording:
+            # Stopped while the app was not running (e.g. on the camera itself).
+            self._open_idle.add(cam.id)
+            if self._open_idle >= set(sess["cameras"]):
+                self._close_open_session()
+
+    def _matches_open_session(self, cam_id: str, started_at: float | None) -> bool:
+        if started_at is None:
+            return False
+        sess = self._open_session
+        sent = ((sess.get("start") or {}).get(cam_id) or {}).get("sent_at")
+        ref = sent or sess.get("requested_at")
+        return ref is not None and abs(started_at - ref) <= RESUME_TOLERANCE_S
+
+    def _resume_session(self, cam_id: str) -> None:
+        """A camera of the open session is still recording: carry on with that session,
+        so the later stop is logged under the same session_id."""
+        sess = self._open_session
+        self._open_session = None
+        sess.setdefault("resumed", []).append({"at": time.time(), "first_camera": cam_id})
+        self.session = sess
+        log.info("resumed session %s: %s is still recording", sess["session_id"], cam_id)
+        self._log_session("resume")
+        self.events.publish({"type": "session", "action": "resume", "ts": time.time(),
+                             "session": self.session})
+
+    def _close_open_session(self) -> None:
+        """Every camera of the open session reports it is no longer recording: log the
+        stop, marked as not sent by the app (no stop time is known)."""
+        sess = self._open_session
+        self._open_session = None
+        now = time.time()
+        sess["stop"] = {"requested_at": None, "result": None, "camera_record_started_at": None,
+                        "sleep": None, "stopped_while_app_down": True, "noticed_at": now}
+        self.session = sess
+        log.info("session %s was stopped while the app was not running", sess["session_id"])
+        self._log_session("stop")
+        self.events.publish({"type": "session", "action": "stop", "ts": now, "session": self.session})
 
     # -------------------------------------------------------- connections
     async def start(self) -> None:
@@ -186,6 +267,7 @@ class CameraManager:
         return CommandResult(False, error=error)
 
     def _finish_start(self, cams, results, t_req, woke, label) -> dict:
+        self._open_session = None       # a new session supersedes the one left open
         res = {c.id: r.as_dict() for c, r in zip(cams, results)}
         sent = [r["sent_at"] for r in res.values() if r.get("sent_at")]
         self.session = {
