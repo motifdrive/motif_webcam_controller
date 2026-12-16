@@ -20,7 +20,7 @@ log_dir = "logs"          # 녹화 세션 로그(sessions.jsonl) 위치
 # 카메라로 시각(+RTK 위치)을 보내 녹화를 동기화 (GPS 데이터 푸시 0x00 0x17)
 # - 시각: 항상 PC 시스템 시각 (동기화·로그의 기준). 매 정각 초에 맞춰 rate_hz로 보냄
 # - 위치: RTK가 유효한 위치(RMC A + GGA fix)를 줄 때만 넣고, 없으면 비움
-# 포트 확인 방법: README_LINUX.md "RTK(GPS) 수신 포트 설정" / osmo-ctl gps-check
+# 포트 확인 방법: README.md "6. RTK(GPS) 수신" / osmo-ctl gps-check
 [gps]
 enabled = true
 source = "serial"                # "serial" = RTK UART, "file" = NMEA 로그 재생(시험용)

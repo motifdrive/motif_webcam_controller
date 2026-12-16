@@ -1,7 +1,12 @@
 # Osmo Action Controller — WSL2 개발/테스트 가이드
 
-Windows 노트북의 WSL2(Ubuntu 24.04)에서 소스 코드로 실행하고 테스트하는 방법입니다.
-CAR-PC(Linux)에 설치해서 쓰는 방법은 [README_LINUX.md](README_LINUX.md)를 보세요.
+Windows 노트북의 WSL2(Ubuntu 24.04)에서 소스 코드로 실행하고 테스트하는 방법, WSL에서만 필요한 설정과 문제 해결입니다.
+
+- 카메라 등록, 앱 화면, 명령어·API, RTK 시각 동기화, 공통 문제 해결: [README.md](README.md)
+- CAR-PC(Linux)에 설치해서 쓰는 방법: [README_LINUX.md](README_LINUX.md)
+- 녹화 후 영상 정렬·정리: [README_VIDEO_SYNC.md](README_VIDEO_SYNC.md)
+
+이 문서의 명령은 소스 실행 기준이라 `osmo-ctl` 대신 `.venv/bin/python -m osmo_ctl`을 씁니다.
 
 WSL2는 PC의 블루투스를 직접 쓸 수 없어서, **블루투스 USB 장치를 usbipd로 WSL에 넘기는** 준비가 필요합니다.
 카메라 없이 화면·API만 확인할 때는 블루투스 준비 없이 [4. 실행](#4-실행)의 `--simulate`로 바로 실행할 수 있습니다.
@@ -81,13 +86,12 @@ usbipd unbind --busid 7-10       # 재부팅이 필요할 수 있음
 
 ## 3. 카메라 등록
 
-1. 카메라 전원을 켜고 **설정 → 무선 연결**을 켭니다.
-2. 앱이 꺼진 상태에서 검색합니다.
-   ```bash
-   .venv/bin/python -m osmo_ctl scan
-   ```
-3. `config.toml`(없으면 `cp config.example.toml config.toml`) 맨 아래에 출력된 `[[camera]]` 블록을 붙여넣습니다.
-   `id`는 겹치면 안 되고, 예시 카메라(`AA:BB:CC:...`)는 지웁니다.
+[README.md](README.md) 1장과 같습니다. 검색 명령만 소스 실행 형태로 씁니다.
+
+```bash
+cp config.example.toml config.toml      # 처음 한 번
+.venv/bin/python -m osmo_ctl scan       # 앱이 꺼진 상태에서
+```
 
 ## 4. 실행
 
@@ -103,7 +107,8 @@ usbipd unbind --busid 7-10       # 재부팅이 필요할 수 있음
 - API로 녹화: `curl -X POST localhost:8100/api/record/start` / `curl -X POST localhost:8100/api/record/stop`
   (Windows 브라우저에서도 `http://localhost:8100/docs` 로 접근 가능)
 - 녹화 로그: `logs/sessions.jsonl`
-- 화면과 API 사용법은 CAR-PC와 같습니다: [README_LINUX.md](README_LINUX.md)의 3~5장.
+- 화면·명령어·API·RTK 사용법은 CAR-PC와 같습니다: [README.md](README.md) 2~6장.
+- RTK USB-시리얼을 WSL에서 쓰려면 블루투스처럼 `usbipd bind` / `attach`로 넘긴 뒤 `/dev/ttyUSB*`를 지정합니다.
 
 ### 재부팅 후 다시 실행하는 순서
 
@@ -123,7 +128,21 @@ CAR-PC가 같은 Ubuntu 24.04이므로 WSL에서 빌드한 결과를 그대로 �
 `dist/osmo-ctl-<버전>-linux-x86_64.tar.gz`가 만들어집니다. 이 파일을 CAR-PC로 복사해
 [README_LINUX.md](README_LINUX.md)대로 설치합니다. (빌드한 OS보다 오래된 Ubuntu에서는 실행되지 않습니다.)
 
-## 6. 문제 해결 (WSL 전용)
+## 6. 녹화 영상 다루기 (WSL)
+
+Windows에 꽂은 SD 카드나 외장 드라이브는 WSL에서 `/mnt/<드라이브 문자>`로 보입니다 (예: `E:` → `/mnt/e`).
+
+```bash
+.venv/bin/python -m osmo_ctl align /mnt/e/DCIM/DJI_001
+python3 tools/osmo_sync_report.py /mnt/d/rec --organize
+```
+
+- `/mnt/*`(Windows 드라이브)는 WSL 내부 디스크보다 읽기가 느립니다. 영상이 많으면 시간이 더 걸립니다.
+- `osmo_sync_report.py`는 표준 라이브러리만 쓰므로 Windows의 Python으로 직접 실행해도 됩니다. 자세한 사용법: [README_VIDEO_SYNC.md](README_VIDEO_SYNC.md)
+
+## 7. 문제 해결 (WSL 전용)
+
+공통 문제(승인 팝업, `code 214`, 깨우기 실패, GPS 등)는 [README.md](README.md) 7장을 보세요.
 
 | 증상 | 조치 |
 |---|---|
@@ -135,6 +154,5 @@ CAR-PC가 같은 Ubuntu 24.04이므로 WSL에서 빌드한 결과를 그대로 �
 | `doctor`에서 `adapter powered` NG, `bluetoothctl`에 `No default controller available` | 펌웨어 로드 실패 → `./scripts/wsl_bt_setup.sh` |
 | 스크립트 실행 후에도 컨트롤러 없음 | `sudo dmesg \| grep -i bluetooth \| tail -20` 확인. `firmware ... (-2)`면 `sudo apt install linux-firmware` 후 재실행 |
 | 창이 안 뜸 (`xcb` 오류) | WSLg 미동작. `echo $WAYLAND_DISPLAY`가 비어 있으면 `wsl --update` 후 WSL 재시작 |
-| `org.bluez.Error.InProgress` | 다른 연결 시도 진행 중. 자동 재시도됨 |
 | 슬립 카메라 일부가 안 깨어남 (`camera did not wake up`) | `doctor`의 `BlueZ Experimental` 확인 → NG면 `./scripts/bt_enable_experimental.sh` |
-| 카메라 연결 후 `camera did not approve the connection` | 카메라 화면 승인 팝업을 누르지 않음 |
+| `doctor`는 OK인데 USB 동글을 뽑았다 꽂은 뒤 안 됨 | 다시 꽂으면 attach가 풀림 → 2-3, 2-4 다시 |
