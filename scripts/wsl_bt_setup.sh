@@ -18,10 +18,17 @@ has_controller() { bluetoothctl list 2>/dev/null | grep -q '^Controller'; }
 # dmesg에서 로드 실패한 펌웨어를 찾아 STAGE로 복사(압축이면 풀어서). 새로 넣은 게 있으면 0.
 stage_firmware() {
   local staged=1
-  for fw in $(sudo dmesg | grep -oE 'firmware file \S+ \(-2\)' | awk '{print $3}' | sort -u); do
-    local base="${fw%.*}"
+  # Intel(btintel): "Failed to load Intel firmware file intel/ibt-....sfi (-2)"
+  # Realtek(btrtl) 등 request_firmware 사용: "Direct firmware load for rtl_bt/rtl8761bu_fw.bin failed with error -2"
+  local missing
+  missing=$( { sudo dmesg | grep -oE 'firmware file \S+ \(-2\)' | awk '{print $3}'
+               sudo dmesg | grep -oE 'Direct firmware load for \S+ failed with error -2' | awk '{print $5}'
+             } | sort -u)
+  for fw in $missing; do
+    local names=("$fw")
     # Intel은 .sfi 다음에 같은 이름의 .ddc도 읽는다
-    for name in "$fw" "$base.ddc"; do
+    [[ "$fw" == *.sfi ]] && names+=("${fw%.*}.ddc")
+    for name in "${names[@]}"; do
       local dst="$STAGE/$name"
       [[ -s "$dst" ]] && continue
       mkdir -p "$(dirname "$dst")"
@@ -43,7 +50,7 @@ stage_firmware() {
 }
 
 reload_driver() {
-  sudo modprobe -r btusb btintel 2>/dev/null || true
+  sudo modprobe -r btusb btintel btrtl 2>/dev/null || true
   sleep 1
   sudo modprobe btusb
 }
